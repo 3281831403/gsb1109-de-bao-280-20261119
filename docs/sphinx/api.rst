@@ -66,6 +66,34 @@ API
    :members:
    :undoc-members:
 
+.. autoclass:: s2sphere.CoveringDiagnosis
+   :members:
+   :undoc-members:
+
+.. autoclass:: s2sphere.CoveringGrowth
+   :members:
+   :undoc-members:
+
+.. autoclass:: s2sphere.ParameterAttempt
+   :members:
+   :undoc-members:
+
+.. autoclass:: s2sphere.WitnessMinimum
+   :members:
+   :undoc-members:
+
+.. autoclass:: s2sphere.BoundaryWitness
+   :members:
+   :undoc-members:
+
+.. autofunction:: s2sphere.diagnose_covering
+.. autofunction:: s2sphere.witness_minimum
+.. autofunction:: s2sphere.boundary_witnesses
+.. autofunction:: s2sphere.closed_cell_membership
+.. autofunction:: s2sphere.contained_cells
+.. autofunction:: s2sphere.interior_centred_cells
+.. autofunction:: s2sphere.outer_intersecting_cells
+
 .. autoclass:: s2sphere.SphereInterval
    :members:
    :undoc-members:
