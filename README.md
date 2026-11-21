@@ -436,6 +436,48 @@ The following issues have been fixed:
 Stuff happened.
 
 
+## PALETTE MASK COMPOSITION
+
+`code/cadastral.py` composes palette masks (colour type 3 PNGs) into a
+cadastral classification.  Each tile keeps its own index-to-class table,
+so one palette colour may mean different classes on different tiles.
+
+```python
+from cadastral import Tile, Composite
+
+left = Tile.from_png("left", "left.png", {0: "residential", 2: "farm"})
+right = Tile.from_png("right", "right.png", {0: "water"}, origin=(0, 0))
+composite = Composite([left, right], priority=["right", "left"],
+                      arrival="left")
+
+composite.classes()          # effective class per pixel
+composite.statuses()         # known/unknown/transparent/undefined
+composite.cell(x, y)         # source, covered candidate, previous, history
+composite.update_mapping(right, {3: "woodland"})
+composite.revoke(right, 0)   # falls back to the tile below
+```
+
+Rules:
+
+- The highest-priority tile with a known class wins.
+- Transparent palette entries and indices without a mapping never hide a
+  known class below them, but their evidence is retained in
+  `cell()["covered"]`/`["occluded"]`.
+- `unknown`, `transparent` and `undefined` are distinct states.
+- `arrival` may be `"left"` or `"right"`; both give the same classes and
+  sources.
+- A mask is read eagerly, so mapping updates work after the source PNG
+  is deleted.  Only cells that reference changed indices are recomputed;
+  unaffected cells keep their result and source object.
+- `write_png()` writes the classification; `write_colour_png()` writes
+  the effective source's original colour as extra information.
+
+The module can also be run on two PNGs:
+
+    python code/cadastral.py left.png right.png \
+        --left-mapping left.json --right-mapping right.json --arrival left
+
+
 ## MANIFEST
 
 - .../ - top-level crud (like this README, and setup.py).
