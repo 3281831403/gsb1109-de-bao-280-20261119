@@ -829,3 +829,17 @@ class InMemoryEntityContainer(object):
                         from_storage,
                         to_storage,
                         np.name)
+
+    def preflight_import(self, entity_set_name, entries,
+                         address_properties=None):
+        """Preflights a batch of JSON mutations without writing.
+
+        This is a thin convenience wrapper around
+        :py:func:`pyslet.odata2.importplan.preflight_batch`.  The
+        entity set is looked up by name in this container; *entries*
+        and *address_properties* are passed through unchanged.  Neither
+        the container's store nor the model is modified."""
+        from . import importplan
+        entity_set = self.container_def[entity_set_name]
+        return importplan.preflight_batch(
+            entity_set, entries, address_properties=address_properties)

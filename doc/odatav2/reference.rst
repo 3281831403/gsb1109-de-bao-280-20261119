@@ -18,6 +18,7 @@ scenarios.
    metadata
    client
    memds
+   importplan
    sqlds
    server
 
