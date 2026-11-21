@@ -1,0 +1,138 @@
+PyPika report diagnosis -- station S1, years 2024/2025
+business rule: per year ORDER BY day LIMIT 10, then merged ORDER BY score DESC LIMIT 3
+
+== Step 0: source data and per-year candidate keys (diagnostic side query) ==
+
+### all 2024 rows in business order (LIMIT 10 line marked)
+SELECT "event_id","report_no","score","day" FROM "daily_reports" WHERE "station"='S1' AND "year"=2024 ORDER BY "day","event_id";
+    event_id | report_no | score | day
+    E2024-001 | X | 99 | 2024-01-01
+    E2024-002 | Y | 98 | 2024-01-02
+    E2024-003 | Z | 97 | 2024-01-03
+    E2024-004 | R04 | 90 | 2024-01-04
+    E2024-005 | R05 | 89 | 2024-01-05
+    E2024-006 | R06 | 88 | 2024-01-06
+    E2024-007 | R07 | 87 | 2024-01-07
+    E2024-008 | R08 | 86 | 2024-01-08
+    E2024-009 | R09 | 85 | 2024-01-09
+    E2024-010 | R10 | 84 | 2024-01-10
+    E2024-011 | R11 | 96 | 2024-01-10
+    E2024-012 | R12 | 95 | 2024-01-11
+    (12 row(s))
+    --> first 10 enter the per-year candidates; the rest are cut by the per-year LIMIT
+
+### all 2025 rows in business order (LIMIT 10 line marked)
+SELECT "event_id","report_no","score","day" FROM "daily_reports" WHERE "station"='S1' AND "year"=2025 ORDER BY "day","event_id";
+    event_id | report_no | score | day
+    E2025-001 | X | 99 | 2025-01-01
+    E2025-002 | W02 | 94 | 2025-01-02
+    E2025-003 | W03 | 93 | 2025-01-03
+    E2025-004 | W04 | 92 | 2025-01-04
+    E2025-005 | W05 | 91 | 2025-01-05
+    E2025-006 | W06 | 90 | 2025-01-06
+    E2025-007 | W07 | 89 | 2025-01-07
+    E2025-008 | W08 | 88 | 2025-01-08
+    E2025-009 | W09 | 87 | 2025-01-09
+    E2025-010 | W10 | 86 | 2025-01-10
+    E2025-011 | R13 | 85 | 2025-01-11
+    E2025-012 | R14 | 84 | 2025-01-12
+    (12 row(s))
+    --> first 10 enter the per-year candidates; the rest are cut by the per-year LIMIT
+
+== Step 1: Report 1 as shipped (LIMIT applied to the merged union) ==
+
+### Report 1: UNION ALL both years, then ORDER BY day LIMIT 10, then top 3 by score
+SELECT "sq0"."report_no","sq0"."score" FROM (SELECT "report_no","score","day" FROM "daily_reports" WHERE "station"='S1' AND "year"=2024 UNION ALL SELECT "report_no","score","day" FROM "daily_reports" WHERE "station"='S1' AND "year"=2025 ORDER BY "day" LIMIT 10) "sq0" ORDER BY "sq0"."score" DESC LIMIT 3;
+    report_no | score
+    X | 99
+    Y | 98
+    Z | 97
+    (3 row(s))
+    note: ORDER BY day + LIMIT 10 sits OUTSIDE the union -> all 2025 rows,
+    including E2025-001 (report_no X, score 99), are cut before scoring.
+
+== Step 2: Report 2 as shipped (per-year LIMIT, plain UNION) ==
+
+### Report 2: per-year LIMIT 10 subqueries, UNION (distinct), then top 3 by score
+SELECT "sq0"."report_no","sq0"."score" FROM (SELECT * FROM (SELECT "report_no","score" FROM "daily_reports" WHERE "station"='S1' AND "year"=2024 ORDER BY "day","event_id" LIMIT 10) "sq0" UNION SELECT * FROM (SELECT "report_no","score" FROM "daily_reports" WHERE "station"='S1' AND "year"=2025 ORDER BY "day","event_id" LIMIT 10) "sq0") "sq0" ORDER BY "sq0"."score" DESC LIMIT 3;
+    report_no | score
+    X | 99
+    Y | 98
+    Z | 97
+    (3 row(s))
+
+-- dedup evidence without touching the original UNION projection --
+
+### same union with UNION ALL (count only)
+SELECT COUNT(*) AS n FROM (SELECT * FROM (SELECT "report_no","score" FROM "daily_reports" WHERE "station"='S1' AND "year"=2024 ORDER BY "day","event_id" LIMIT 10) "sq0" UNION ALL SELECT * FROM (SELECT "report_no","score" FROM "daily_reports" WHERE "station"='S1' AND "year"=2025 ORDER BY "day","event_id" LIMIT 10) "sq0");
+    n
+    20
+    (1 row(s))
+
+### same union with UNION distinct (count only)
+SELECT COUNT(*) AS n FROM (SELECT * FROM (SELECT "report_no","score" FROM "daily_reports" WHERE "station"='S1' AND "year"=2024 ORDER BY "day","event_id" LIMIT 10) "sq0" UNION SELECT * FROM (SELECT "report_no","score" FROM "daily_reports" WHERE "station"='S1' AND "year"=2025 ORDER BY "day","event_id" LIMIT 10) "sq0");
+    n
+    19
+    (1 row(s))
+
+### which selected events project to the same (report_no, score) row
+SELECT a.event_id AS key_2024, b.event_id AS key_2025, a.report_no, a.score FROM (SELECT * FROM (SELECT "event_id","report_no","score" FROM "daily_reports" WHERE "station"='S1' AND "year"=2024 ORDER BY "day","event_id" LIMIT 10) "sq0") a JOIN (SELECT * FROM (SELECT "event_id","report_no","score" FROM "daily_reports" WHERE "station"='S1' AND "year"=2025 ORDER BY "day","event_id" LIMIT 10) "sq0") b ON a.report_no = b.report_no AND a.score = b.score;
+    key_2024 | key_2025 | report_no | score
+    E2024-001 | E2025-001 | X | 99
+    (1 row(s))
+
+== Step 3: independent controls (2x2: limit position x dedup mode) ==
+
+### merged LIMIT + UNION ALL  (= Report 1)
+SELECT "sq0"."report_no","sq0"."score" FROM (SELECT "report_no","score","day" FROM "daily_reports" WHERE "station"='S1' AND "year"=2024 UNION ALL SELECT "report_no","score","day" FROM "daily_reports" WHERE "station"='S1' AND "year"=2025 ORDER BY "day" LIMIT 10) "sq0" ORDER BY "sq0"."score" DESC LIMIT 3;
+    report_no | score
+    X | 99
+    Y | 98
+    Z | 97
+    (3 row(s))
+    => visible (report_no, score): [('X', 99), ('Y', 98), ('Z', 97)]
+
+### merged LIMIT + UNION      (cross control)
+SELECT "sq0"."report_no","sq0"."score" FROM (SELECT "report_no","score","day" FROM "daily_reports" WHERE "station"='S1' AND "year"=2024 UNION SELECT "report_no","score","day" FROM "daily_reports" WHERE "station"='S1' AND "year"=2025 ORDER BY "day" LIMIT 10) "sq0" ORDER BY "sq0"."score" DESC LIMIT 3;
+    report_no | score
+    X | 99
+    Y | 98
+    Z | 97
+    (3 row(s))
+    => visible (report_no, score): [('X', 99), ('Y', 98), ('Z', 97)]
+
+### per-year LIMIT + UNION    (= Report 2)
+SELECT "sq0"."report_no","sq0"."score" FROM (SELECT * FROM (SELECT "report_no","score" FROM "daily_reports" WHERE "station"='S1' AND "year"=2024 ORDER BY "day","event_id" LIMIT 10) "sq0" UNION SELECT * FROM (SELECT "report_no","score" FROM "daily_reports" WHERE "station"='S1' AND "year"=2025 ORDER BY "day","event_id" LIMIT 10) "sq0") "sq0" ORDER BY "sq0"."score" DESC LIMIT 3;
+    report_no | score
+    X | 99
+    Y | 98
+    Z | 97
+    (3 row(s))
+    => visible (report_no, score): [('X', 99), ('Y', 98), ('Z', 97)]
+
+### per-year LIMIT + UNION ALL (both fixed)
+SELECT "sq0"."report_no","sq0"."score" FROM (SELECT * FROM (SELECT "report_no","score" FROM "daily_reports" WHERE "station"='S1' AND "year"=2024 ORDER BY "day","event_id" LIMIT 10) "sq0" UNION ALL SELECT * FROM (SELECT "report_no","score" FROM "daily_reports" WHERE "station"='S1' AND "year"=2025 ORDER BY "day","event_id" LIMIT 10) "sq0") "sq0" ORDER BY "sq0"."score" DESC LIMIT 3;
+    report_no | score
+    X | 99
+    X | 99
+    Y | 98
+    (3 row(s))
+    => visible (report_no, score): [('X', 99), ('X', 99), ('Y', 98)]
+
+== Step 4: correct construction (per-year LIMIT, UNION ALL, event key kept) ==
+
+### final top 3, ties on score broken by unique event key
+SELECT "sq0"."report_no","sq0"."score","sq0"."event_id" FROM (SELECT * FROM (SELECT "report_no","score","event_id" FROM "daily_reports" WHERE "station"='S1' AND "year"=2024 ORDER BY "day","event_id" LIMIT 10) "sq0" UNION ALL SELECT * FROM (SELECT "report_no","score","event_id" FROM "daily_reports" WHERE "station"='S1' AND "year"=2025 ORDER BY "day","event_id" LIMIT 10) "sq0") "sq0" ORDER BY "sq0"."score" DESC,"sq0"."event_id" LIMIT 3;
+    report_no | score | event_id
+    X | 99 | E2024-001
+    X | 99 | E2025-001
+    Y | 98 | E2024-002
+    (3 row(s))
+    E2024-001 and E2025-001 both score 99 -> tie resolved by event_id;
+    both source events are kept (UNION ALL), so 'X' correctly appears twice.
+
+== Conclusion ==
+Report 1 loses E2025-001 (X,99) at the misplaced merged LIMIT 10 (before scoring).
+Report 2 selects E2025-001 into the 2025 ten, then plain UNION collapses it
+into E2024-001's identical (X,99) projection (after selection).
+Both shipped reports therefore show [X, Y, Z] instead of [X, X, Y].
