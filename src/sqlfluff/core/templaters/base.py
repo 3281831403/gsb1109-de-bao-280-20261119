@@ -521,7 +521,6 @@ class RawTemplater:
     # full RenderedFile across the IPC boundary.  Set to False for any
     # templater that requires main-process state (e.g. dbt's manifest).
     templates_in_worker: bool = True
-
     # --- Warm Worker Protocol (duck-typed) ---
     #
     # When ``supports_warm_workers = True``, the ``WarmWorkerRunner``

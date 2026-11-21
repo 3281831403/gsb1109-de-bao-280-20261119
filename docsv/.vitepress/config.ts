@@ -55,6 +55,7 @@ const CONFIGURATION: DefaultTheme.SidebarItem[] = [
     { text: 'Rules', link: '/configuration/rules' },
     { text: 'Layout & Formatting', link: '/configuration/layout' },
     TEMPLATING,
+    { text: 'Incremental Linting', link: '/configuration/incremental-linting' },
     { text: 'Ignoring Errors', link: '/configuration/ignoring' },
     { text: "Default Configuration", link: '/configuration/defaults' },
 ]

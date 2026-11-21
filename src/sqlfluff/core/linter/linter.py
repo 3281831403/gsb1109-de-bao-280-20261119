@@ -31,6 +31,21 @@ from sqlfluff.core.linter.common import (
 )
 from sqlfluff.core.linter.discovery import paths_from_path
 from sqlfluff.core.linter.fix import apply_fixes, compute_anchor_edit_info
+from sqlfluff.core.linter.incremental import (
+    REASON_FIXING,
+    REASON_MISS,
+    STAGE_PARSE,
+    STAGE_RENDER,
+    STAGE_RULES,
+    IncrementalLintCache,
+    StageStats,
+    digest_text,
+    mapping_digest,
+    render_config_digest,
+    render_key,
+    rendered_text_digest,
+    rules_digest,
+)
 from sqlfluff.core.linter.linted_dir import LintedDir
 from sqlfluff.core.linter.linted_file import (
     TMP_PRS_ERROR_TYPES,
@@ -99,6 +114,19 @@ class Linter:
         self.formatter = formatter
         # Store references to user rule classes
         self.user_rules = user_rules or []
+        # Optional cache used to reuse render, parse and rule results between
+        # runs. It is opt-in: unless configured, every file is linted in full.
+        self.incremental_cache: Optional["IncrementalLintCache"] = None
+
+    def enable_incremental_lint(self, path: Optional[str] = None) -> None:
+        """Enable reuse of lint results between runs.
+
+        Args:
+            path: Optional file to persist results to. When omitted, results
+                are only reused within this process (for example by a second
+                ``lint_paths`` call).
+        """
+        self.incremental_cache = IncrementalLintCache(path=path)
 
     def get_rulepack(self, config: Optional[FluffConfig] = None) -> RulePack:
         """Get hold of a set of rules."""
@@ -945,6 +973,95 @@ class Linter:
     # These are tied to a specific instance and so are not necessarily
     # safe to use in parallel operations.
 
+    def _incremental_render(
+        self,
+        *,
+        raw_file: str,
+        fname: str,
+        config: FluffConfig,
+        encoding: str,
+        cache: IncrementalLintCache,
+        stats: StageStats,
+    ) -> RenderedFile:
+        """Render a file, reusing a cached render only when it is still valid.
+
+        Records the templates a render actually used, so that reuse is precise:
+        editing a macro the file never called does not invalidate it, while
+        replacing a search path with a different file that defines a
+        same-named macro does.
+        """
+        from sqlfluff.core.templaters.incremental_support import (
+            RecordedDependencyRecorder,
+            recording,
+        )
+
+        recorder = RecordedDependencyRecorder()
+        key = render_key(digest_text(raw_file), render_config_digest(config))
+        record, miss_reason = cache.lookup_render(key, current_config=config)
+        if record is not None:
+            stats.record(STAGE_RENDER, reused=True)
+            # The cached render already reflects this source and config, and
+            # its slicing is what the parse and rule stages will use.
+            linter_logger.debug("Reused render for %s", fname)
+            return record.rendered
+        stats.record(STAGE_RENDER, reused=False, reason=miss_reason or REASON_MISS)
+        with recording(recorder):
+            rendered = self.render_string(raw_file, fname, config, encoding)
+        cache.store_render(key, rendered, recorder)
+        return rendered
+
+    def _incremental_parse(
+        self,
+        *,
+        rendered: RenderedFile,
+        rendered_digest: str,
+        mapping: str,
+        cache: IncrementalLintCache,
+        stats: StageStats,
+    ) -> ParsedString:
+        """Parse a rendered file, reusing a cached parse when possible.
+
+        Parsing is keyed by the rendered text, the source mapping and the
+        dialect. The mapping is included because parse trees carry source
+        positions; two files can render identically while their source lines
+        differ.
+        """
+        dialect = str(rendered.config.get("dialect"))
+        record = cache.lookup_parse(rendered_digest, mapping, dialect)
+        if record is not None:
+            stats.record(STAGE_PARSE, reused=True)
+            return record.parsed
+        parsed = self.parse_rendered(rendered)
+        stats.record(STAGE_PARSE, reused=False, reason=REASON_MISS)
+        stats.variants_parsed += len(parsed.parsed_variants)
+        cache.store_parse(rendered_digest, mapping, dialect, parsed)
+        return parsed
+
+    def _incremental_rules(
+        self,
+        *,
+        rendered_digest: str,
+        source_digest: str,
+        mapping: str,
+        config: FluffConfig,
+        fix: bool,
+        cache: IncrementalLintCache,
+        stats: StageStats,
+    ) -> Optional[LintedFile]:
+        """Return a cached rule result when everything it depends on matches."""
+        if fix:
+            stats.record(STAGE_RULES, reused=False, reason=REASON_FIXING)
+            return None
+        rules_key = rules_digest(config)
+        record = cache.lookup_rules(
+            rendered_digest, source_digest, mapping, rules_key
+        )
+        if record is None:
+            stats.record(STAGE_RULES, reused=False, reason=REASON_MISS)
+            return None
+        stats.record(STAGE_RULES, reused=True)
+        return cast(LintedFile, record.linted_file)
+
     def render_string(
         self, in_str: str, fname: str, config: FluffConfig, encoding: str
     ) -> RenderedFile:
@@ -1125,6 +1242,153 @@ class Linter:
             formatter=self.formatter,
             encoding=encoding,
         )
+
+    def lint_paths_incremental(
+        self,
+        paths: tuple[str, ...],
+        cache_path: Optional[str] = None,
+        fix: bool = False,
+        ignore_files: bool = True,
+    ) -> tuple[LintingResult, StageStats]:
+        """Lint paths, reusing unchanged render, parse and rule results.
+
+        Results are persisted to ``cache_path`` (when given) so a later
+        process can reuse them. The returned :class:`StageStats` reports the
+        work this run actually did, aggregated over every file.
+
+        Incremental reuse is a cache: it never changes the result a full run
+        would produce, because a stage is only reused when all of its inputs
+        are unchanged.
+        """
+        self.enable_incremental_lint(cache_path)
+        cache = self.incremental_cache
+        result = LintingResult()
+        combined = StageStats()
+        for path in paths or (os.getcwd(),):
+            linted_dir = LintedDir(path)
+            result.add(linted_dir)
+            for fname in paths_from_path(
+                path,
+                ignore_non_existent_files=False,
+                ignore_files=ignore_files,
+                target_file_exts=self.config.get(
+                    "sql_file_exts", default=".sql"
+                ).lower().split(","),
+            ):
+                linted_file, stats = self.lint_file_incremental(
+                    fname, self.config, fix=fix
+                )
+                linted_dir.add(linted_file)
+                combined.merge(stats)
+        result.stop_timer()
+        if cache is not None:
+            cache.save()
+        return result, combined
+
+    def lint_file_incremental(
+        self,
+        fname: str,
+        root_config: FluffConfig,
+        fix: bool = False,
+        retain_files: bool = True,
+    ) -> tuple[LintedFile, StageStats]:
+        """Lint a single file, reusing unchanged stages from the cache.
+
+        This is the incremental counterpart to ``render_file`` followed by
+        ``lint_rendered``. It reports the work it actually did in a
+        :class:`StageStats`, so callers can verify that a stage was reused
+        rather than rerun (and, importantly, that a cached Jinja macro
+        compilation is not being counted as a reused lint).
+
+        Args:
+            fname: The file to lint.
+            root_config: The config for the run.
+            fix: Whether to apply fixes. Fixing always reruns the rules.
+            retain_files: Whether the caller keeps the result (parallel
+                runners pass this through).
+
+        Returns:
+            The linted file and the actual stage counts.
+        """
+        cache = self.incremental_cache
+        stats = StageStats()
+        if cache is None:  # pragma: no cover - callers enable it first
+            raw_file, config, encoding = self.load_raw_file_and_config(
+                fname, root_config
+            )
+            rendered = self.render_string(raw_file, fname, config, encoding)
+            rule_pack = self.get_rulepack(config=rendered.config)
+            stats.record(STAGE_RENDER, reused=False, reason=REASON_MISS)
+            stats.record(STAGE_PARSE, reused=False, reason=REASON_MISS)
+            stats.record(STAGE_RULES, reused=False, reason=REASON_MISS)
+            return (
+                self.lint_rendered(rendered, rule_pack, fix, None),
+                stats,
+            )
+
+        raw_file, config, encoding = self.load_raw_file_and_config(fname, root_config)
+        rendered = self._incremental_render(
+            raw_file=raw_file,
+            fname=fname,
+            config=config,
+            encoding=encoding,
+            cache=cache,
+            stats=stats,
+        )
+        rendered_digest = rendered_text_digest(rendered)
+        # The source mapping is per variant; use the root variant's mapping as
+        # the identity for the whole file (as that is the one whose source
+        # positions are reported).
+        root_variant = (
+            rendered.templated_variants[0] if rendered.templated_variants else None
+        )
+        mapping = mapping_digest(root_variant)
+        parsed = self._incremental_parse(
+            rendered=rendered,
+            rendered_digest=rendered_digest,
+            mapping=mapping,
+            cache=cache,
+            stats=stats,
+        )
+        rule_pack = self.get_rulepack(config=config)
+        cached = self._incremental_rules(
+            rendered_digest=rendered_digest,
+            source_digest=digest_text(rendered.source_str),
+            mapping=mapping,
+            config=config,
+            fix=fix,
+            cache=cache,
+            stats=stats,
+        )
+        if cached is not None:
+            linted_file = cached
+        else:
+            linted_file = self.lint_parsed(
+                parsed,
+                rule_pack,
+                fix=fix,
+                formatter=None,
+                encoding=encoding,
+            )
+            if not fix:
+                cache.store_rules(
+                    rendered_digest,
+                    digest_text(rendered.source_str),
+                    mapping,
+                    rules_digest(config),
+                    linted_file,
+                )
+        if not retain_files and linted_file.tree and not linted_file.num_violations(
+            fixable=True, filter_warning=False
+        ):
+            linted_file = linted_file._replace(
+                tree=None,
+                segment_counts=(
+                    linted_file.tree.count_segments(raw_only=False),
+                    linted_file.tree.count_segments(raw_only=True),
+                ),
+            )
+        return linted_file, stats
 
     def lint_string_wrapped(
         self,

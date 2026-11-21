@@ -749,6 +749,24 @@ def _use_rust_engine(
     default=None,
     help="Set the Python recursion limit before linting.",
 )
+@click.option(
+    "--incremental",
+    is_flag=True,
+    help=(
+        "Reuse render, parse and rule results from an earlier run. A stage is "
+        "only reused when everything it depends on is unchanged, so results "
+        "match a full run."
+    ),
+)
+@click.option(
+    "--incremental-cache",
+    default=None,
+    type=click.Path(dir_okay=False),
+    help=(
+        "File used to persist incremental lint results. Implies --incremental."
+        " When omitted, results are only reused within a single invocation."
+    ),
+)
 @click.argument("paths", nargs=-1, type=click.Path(allow_dash=True))
 def lint(
     paths: tuple[str],
@@ -767,6 +785,8 @@ def lint(
     extra_config_path: Optional[str] = None,
     ignore_local_config: bool = False,
     stdin_filename: Optional[str] = None,
+    incremental: bool = False,
+    incremental_cache: Optional[str] = None,
     **kwargs,
 ) -> None:
     """Lint SQL files via passing a list of files or using stdin.
@@ -777,7 +797,6 @@ def lint(
     be interpreted like passing the current working directory as a path argument.
 
     Linting SQL files:
-
         sqlfluff lint path/to/file.sql
         sqlfluff lint directory/of/sql/files
 
@@ -843,15 +862,41 @@ def lint(
                 sys.stdin.read(), fname="stdin", stdin_filename=stdin_filename
             )
         else:
-            result = lnt.lint_paths(
-                paths,
-                ignore_non_existent_files=False,
-                ignore_files=not disregard_sqlfluffignores,
-                processes=processes,
-                # If we're just linting in the CLI, we don't need to retain the
-                # raw file content. This allows us to reduce memory overhead.
-                retain_files=False,
-            )
+            if incremental or incremental_cache:
+                # NOTE: Incremental linting reports the work actually done so
+                # a user can audit which stages were reused.
+                result, stage_stats = lnt.lint_paths_incremental(
+                    paths,
+                    cache_path=incremental_cache,
+                    ignore_files=not disregard_sqlfluffignores,
+                )
+                formatter.dispatch_message(
+                    "incremental: "
+                    f"rendered={stage_stats.rendered} "
+                    f"parsed={stage_stats.parsed} "
+                    f"ruled={stage_stats.ruled} "
+                    f"(reused render={stage_stats.reused_render}, "
+                    f"parse={stage_stats.reused_parse}, "
+                    f"rules={stage_stats.reused_rules})"
+                    + (
+                        f" reasons={','.join(stage_stats.reasons)}"
+                        if stage_stats.reasons
+                        else ""
+                    ),
+                    OutputKind.VERBOSE,
+                    minimum_verbosity=1,
+                )
+            else:
+                result = lnt.lint_paths(
+                    paths,
+                    ignore_non_existent_files=False,
+                    ignore_files=not disregard_sqlfluffignores,
+                    processes=processes,
+                    # If we're just linting in the CLI, we don't need to retain
+                    # the raw file content. This allows us to reduce memory
+                    # overhead.
+                    retain_files=False,
+                )
 
     # Output the final stats
     if not non_human_output:

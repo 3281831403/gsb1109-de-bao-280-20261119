@@ -242,7 +242,14 @@ def load_config_at_path(path: str) -> ConfigMappingType:
     # succeed while `load_config_file()` later fails to open the unexpanded path.
     p = os.path.expanduser(p)
 
-    d = os.listdir(p)
+    try:
+        d = os.listdir(p)
+    except OSError:
+        # Without read access to the directory we can neither find nor load
+        # config files in it, so behave as if there were none. This keeps an
+        # unreadable ancestor (e.g. a restricted home directory or a macOS
+        # privacy-protected folder) from aborting linting entirely.
+        return configs
     # iterate this way round to make sure things overwrite is the right direction.
     # NOTE: The `configs` variable is passed back in at each stage.
     for fname in filename_options:

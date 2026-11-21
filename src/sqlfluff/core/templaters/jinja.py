@@ -46,6 +46,9 @@ from sqlfluff.core.templaters.base import (
     TemplatedFileSlice,
     large_file_check,
 )
+from sqlfluff.core.templaters.incremental_support import (
+    current_recorder as _current_recorder,
+)
 from sqlfluff.core.templaters.builtins.dbt import (
     DBT_BUILTINS,
     DbtMacroWrapper,
@@ -187,6 +190,82 @@ class UndefinedRecorder:
         yield UndefinedRecorder(f"iter({self.name})", self.undefined_set)
 
 
+def _install_jinja_observers() -> None:
+    """Install dependency observation hooks on Jinja's classes, once.
+
+    Hooking ``Macro._invoke`` sees every macro call, including calls compiled
+    into an imported template and calls through the templater's late bindings.
+    Hooking ``Environment.get_template`` sees every template loaded by name.
+    Both return exactly what the originals did, so rendering is unchanged, and
+    both are no-ops unless a recorder is active for the current render.
+    """
+    from sqlfluff.core.templaters.incremental_support import (
+        current_recorder,
+        observe_macro_invocation,
+    )
+
+    macro_invoke = jinja2.runtime.Macro._invoke
+    if not getattr(macro_invoke, "_sqlfluff_observing", False):
+
+        def observing_invoke(
+            macro: jinja2.runtime.Macro, arguments: Any, autoescape: bool
+        ) -> str:
+            recorder = current_recorder()
+            if recorder is not None:
+                observe_macro_invocation(recorder, macro)
+            return macro_invoke(macro, arguments, autoescape)
+
+        observing_invoke._sqlfluff_observing = True  # type: ignore[attr-defined]
+        jinja2.runtime.Macro._invoke = observing_invoke  # type: ignore[method-assign]
+
+    get_template = Environment.get_template
+    if not getattr(get_template, "_sqlfluff_observing", False):
+
+        def observing_get_template(
+            environment: Environment, name: str, *args: Any, **kwargs: Any
+        ) -> Any:
+            recorder = current_recorder()
+            template = get_template(environment, name, *args, **kwargs)
+            if recorder is not None:
+                filename = getattr(template, "filename", None)
+                if not filename:
+                    recorder.mark_unproven(
+                        f"template {name!r} did not resolve to a file"
+                    )
+                    return template
+                # A template name which is not a literal string is computed
+                # while rendering. We can still see which file it resolved to,
+                # but we can't prove that the same name would resolve there
+                # next time, so the render is not reusable.
+                if not isinstance(name, str) or "{" in name:
+                    recorder.mark_unproven(
+                        f"template name {name!r} is not a literal"
+                    )
+                recorder.add_file(filename)
+                # Macros exported by an imported template are defined in that
+                # template, not in a macro file. Tag them so a change to the
+                # definition the render actually used is noticed.
+                try:
+                    module = template.module
+                except Exception:
+                    module = None
+                if module is not None:
+                    with open(filename, encoding="utf-8") as handle:
+                        source = handle.read()
+                    macros = {
+                        key: value
+                        for key, value in vars(module).items()
+                        if isinstance(value, jinja2.runtime.Macro)
+                    }
+                    JinjaTemplater._tag_macro_provenance(
+                        macros, path_entry=filename, template=source, env=environment
+                    )
+            return template
+
+        observing_get_template._sqlfluff_observing = True  # type: ignore[attr-defined]
+        Environment.get_template = observing_get_template  # type: ignore[method-assign]
+
+
 class JinjaTemplater(PythonTemplater):
     """A templater using the jinja2 library.
 
@@ -312,9 +391,13 @@ class JinjaTemplater(PythonTemplater):
                     template = opened_file.read()
                 # Update the context with macros from the file.
                 try:
-                    macro_ctx.update(
-                        cls._extract_macros_from_template(template, env=env, ctx=ctx)
+                    extracted = cls._extract_macros_from_template(
+                        template, env=env, ctx=ctx
                     )
+                    cls._tag_macro_provenance(
+                        extracted, path_entry=path_entry, template=template, env=env
+                    )
+                    macro_ctx.update(extracted)
                 except TemplateSyntaxError as err:
                     raise SQLTemplaterError(
                         f"Error in Jinja macro file {os.path.relpath(path_entry)}: "
@@ -337,6 +420,36 @@ class JinjaTemplater(PythonTemplater):
                                 )
                             )
         return macro_ctx
+
+    @staticmethod
+    def _tag_macro_provenance(
+        macros: dict[str, Any],
+        *,
+        path_entry: str,
+        template: str,
+        env: Environment,
+    ) -> None:
+        """Tag loaded macros with their defining file and definition digest.
+
+        Incremental linting uses this to notice when a macro a model actually
+        called has changed, without invalidating models which use a sibling
+        macro in the same file. The tag survives because the macro object is
+        the same one installed in the render context.
+        """
+        from sqlfluff.core.templaters.incremental_support import (
+            digest_text,
+            macro_digests_from_source,
+        )
+
+        real_path = os.path.realpath(path_entry)
+        digests = macro_digests_from_source(template, env)
+        for name, wrapper in macros.items():
+            macro = getattr(wrapper, "macro", wrapper)
+            macro._sqlfluff_origin = (  # type: ignore[attr-defined]
+                real_path,
+                name,
+                digests.get(name, digest_text(template)),
+            )
 
     def _extract_macros_from_config(
         self, config: FluffConfig, env: Environment, ctx: dict[str, Any]
@@ -615,7 +728,10 @@ class JinjaTemplater(PythonTemplater):
         if config:
             macros_path = config.get_section((self.templater_selector, self.name, key))
             if macros_path:
-                result = [s.strip() for s in macros_path.split(",") if s.strip()]
+                if isinstance(macros_path, (list, tuple)):
+                    result = [str(s).strip() for s in macros_path if str(s).strip()]
+                else:
+                    result = [s.strip() for s in macros_path.split(",") if s.strip()]
                 if result:
                     return result
         return None
@@ -645,7 +761,14 @@ class JinjaTemplater(PythonTemplater):
                 (self.templater_selector, self.name, "loader_search_path")
             )
             if loader_search_path:
-                result = [s.strip() for s in loader_search_path.split(",") if s.strip()]
+                if isinstance(loader_search_path, (list, tuple)):
+                    result = [
+                        str(s).strip() for s in loader_search_path if str(s).strip()
+                    ]
+                else:
+                    result = [
+                        s.strip() for s in loader_search_path.split(",") if s.strip()
+                    ]
                 if result:
                     return result
         return None
@@ -708,6 +831,10 @@ class JinjaTemplater(PythonTemplater):
         Returns:
             dict: The templating context.
         """
+        # Jinja resolves `environment.call` when it compiles a template, so the
+        # observation hook has to be installed before any macro or template is
+        # compiled, not just before the model itself renders.
+        self._install_dependency_observers(env)
         # Load the context
         live_context = self.get_context(fname, config)
         # Apply dbt builtin functions if we're allowed.
@@ -776,6 +903,27 @@ class JinjaTemplater(PythonTemplater):
         # Load the context
         env = self._get_jinja_env(config)
         live_context = self._get_env_context(fname, config, env)
+        # Record which files each search path currently resolves to, so a
+        # later lookup can tell that a retargeted path now points somewhere
+        # else even though the old file still exists.
+        recorder = _current_recorder()
+        if recorder is not None:
+            for path_key in (
+                "load_macros_from_path",
+                "exclude_macros_from_path",
+                "loader_search_path",
+            ):
+                for path in self._get_macros_path(config, path_key) or []:
+                    resolved = (
+                        [path]
+                        if os.path.isfile(path)
+                        else [
+                            os.path.join(dirpath, name)
+                            for dirpath, _, names in os.walk(path)
+                            for name in names
+                        ]
+                    )
+                    recorder.add_search_path(f"{path_key}:{path}", resolved)
 
         def render_func(in_str: str) -> str:
             """Used by JinjaTracer to instantiate templates.
@@ -924,6 +1072,26 @@ class JinjaTemplater(PythonTemplater):
             potentially_undefined_variables = meta.find_undeclared_variables(
                 syntax_tree
             )
+            # A template loaded by a computed name can't be proven stable
+            # without rendering, so mark the render's dependency set
+            # incomplete. The linter will then recompute it and say why.
+            recorder = _current_recorder()
+            if recorder is not None:
+                for node in syntax_tree.find_all(
+                    (
+                        jinja2.nodes.Include,
+                        jinja2.nodes.Extends,
+                        jinja2.nodes.Import,
+                        jinja2.nodes.FromImport,
+                    )
+                ):
+                    template = getattr(node, "template", None)
+                    if template is None or not isinstance(
+                        getattr(template, "value", None), str
+                    ):
+                        recorder.mark_unproven(
+                            "template name is computed while rendering"
+                        )
         except Exception as err:
             templater_error = SQLTemplaterError(
                 "Failed to parse Jinja syntax. Correct the syntax or select an "
@@ -1220,6 +1388,16 @@ class JinjaTemplater(PythonTemplater):
                 adjusted_slices,
                 trace.templated_str,
             )
+
+    def _install_dependency_observers(self, env: Environment) -> None:
+        """Install dependency observation hooks for this render.
+
+        The hooks themselves are installed once per process (see
+        :func:`_install_jinja_observers`); this is the per-render call site,
+        kept separate so a templater subclass can override when observation
+        starts.
+        """
+        _install_jinja_observers()
 
     @large_file_check
     def process_with_variants(
