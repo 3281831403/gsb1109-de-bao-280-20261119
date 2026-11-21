@@ -68,6 +68,17 @@ your current directory:
 
 Development moved to gitlab: https://gitlab.com/drj11/pypng
 
+New `priarchivepng` tool and `png.archive_grey8` entry point for
+archiving 16-bit greyscale PNGs (for example 10 significant bits
+declared with `sBIT`) as 8-bit grey.  The output is either grey with a
+single `tRNS` transparent value (`L`) or grey--alpha (`LA`); `auto`
+chooses `LA` only when a valid sample would collide with the transparent
+grey level after scaling.  A positional provenance index records the
+source code and validity of every pixel.  The conversion reads the
+source once, forwards, spooling decoded samples to a temporary file so
+that the decoded image is not held in memory.  `read` and `asDirect`
+are unchanged.
+
 If you pass an empty file to PyPNG
 it now raises the builtin Python exception `EOFError`.
 This should make it easier to diagnose _empty file_ problems separately

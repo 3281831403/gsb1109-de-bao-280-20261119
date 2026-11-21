@@ -1,0 +1,10 @@
+#!/bin/sh
+
+# Test that the explicit 8-bit grey archive tool is installed.
+# The detailed conversion checks are in test_png.py.
+
+dir=$(dirname "$0")
+PATH=$(cd "$dir/.." && pwd):$PATH
+export PATH
+
+priarchivepng --help > /dev/null

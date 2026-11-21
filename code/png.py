@@ -177,9 +177,12 @@ import itertools
 import math
 # http://www.python.org/doc/2.4.4/lib/module-operator.html
 import operator
+import os
 import re
 import struct
 import sys
+# Used by the grey8 archive entry point to spool decoded pixels to disk.
+import tempfile
 # http://www.python.org/doc/2.4.4/lib/module-warnings.html
 import warnings
 import zlib
@@ -187,7 +190,9 @@ import zlib
 from array import array
 
 
-__all__ = ['Image', 'Reader', 'Writer', 'write_chunks', 'from_array']
+__all__ = ['Image', 'Reader', 'Writer', 'write_chunks', 'from_array',
+           'Grey8Archive', 'ArchivePixel', 'ArchiveIndex',
+           'archive_grey8', 'read_archive_index']
 
 
 # The PNG signature.
@@ -2030,6 +2035,18 @@ class Reader:
             pixels = itershift(pixels)
         return x, y, pixels, info
 
+    def archive8(self, out=None, mode='auto', index_path=None):
+        """
+        Archive this reader's greyscale image as 8-bit grey.
+
+        This is a convenience wrapper around :func:`archive_grey8`;
+        see that function for the meaning of *mode*, *out*, and
+        *index_path*.  It is an explicit archive entry point and does
+        not change :meth:`read` or :meth:`asDirect`.
+        """
+        return archive_grey8(self, out=out, mode=mode,
+                             index_path=index_path)
+
     def _as_rescale(self, get, targetbitdepth):
         """Helper used by :meth:`asRGB8` and :meth:`asRGBA8`."""
 
@@ -2176,6 +2193,547 @@ class Reader:
         info['greyscale'] = False
         info['planes'] = 4
         return width, height, convert(), info
+
+
+class ArchiveError(ProtocolError):
+    """
+    The source image cannot be archived in the requested 8-bit form.
+    """
+
+
+# A pixel in the source image, as recorded for archive provenance.
+# `code` is the source sample exactly as stored in the PNG
+# (a 16-bit value for the images this facility is intended for);
+# `valid` is false only for the pixel whose code matches the
+# image's ``tRNS`` transparent code.
+ArchivePixel = collections.namedtuple('ArchivePixel', 'code valid')
+
+_ArchiveIndexRecord = struct.Struct('>HB')
+_ArchiveIndexHeader = struct.Struct('>8sBIIBB2sBH')
+# Record format: 16-bit source code, one byte valid flag.
+_ArchiveIndexMagic = b'PRPG8IDX'
+
+
+class ArchiveIndex:
+    """
+    Positional provenance for an image converted by :func:`archive_grey8`.
+
+    The index is stored in a temporary file and is therefore usable for
+    images that are too large to retain in memory.  Look a pixel up by
+    position::
+
+        index[4, 7]             # ArchivePixel(code=..., valid=...)
+        index.get(4, 7)
+        index.code(4, 7)
+        index.valid(4, 7)
+
+    *valid* is ``True`` for a normal (non-transparent) source sample and
+    ``False`` for the sample that matched the source ``tRNS`` code.
+
+    The index can also be written to, and read from, a sidecar file with
+    :meth:`save` and :func:`read_archive_index`.
+    """
+
+    def __init__(self, width, height, source_bitdepth, effective_bitdepth,
+                 mode, transparent, file, close_file=False, data_offset=0):
+        self.width = width
+        self.height = height
+        self.source_bitdepth = source_bitdepth
+        self.effective_bitdepth = effective_bitdepth
+        # 'L' or 'LA' (the output form this index describes).
+        self.mode = mode
+        # The source tRNS code, before scaling.  None if absent.
+        self.transparent = transparent
+        self._file = file
+        self._close_file = close_file
+        self._data_offset = data_offset
+
+    def __len__(self):
+        return self.width * self.height
+
+    def _position(self, x, y=None):
+        if y is None and isinstance(x, (tuple, list)):
+            if len(x) != 2:
+                raise TypeError("position must be a pair (x, y)")
+            x, y = x
+        if y is None:
+            position = operator.index(x)
+            if not 0 <= position < len(self):
+                raise IndexError("pixel position %r is outside the image"
+                                 % (position, ))
+            return position
+        x = operator.index(x)
+        y = operator.index(y)
+        if not (0 <= x < self.width and 0 <= y < self.height):
+            raise IndexError("pixel position (%r, %r) is outside the image"
+                             % (x, y))
+        return y * self.width + x
+
+    def _read_records(self, position, count):
+        if self._file is None:
+            raise ArchiveError("archive index is closed")
+        record = _ArchiveIndexRecord
+        self._file.seek(self._data_offset + position * record.size)
+        data = self._file.read(count * record.size)
+        if len(data) != count * record.size:
+            raise ArchiveError("short archive index")
+        return data
+
+    def _pixel_at(self, position):
+        code, valid = _ArchiveIndexRecord.unpack(
+            self._read_records(position, 1))
+        return ArchivePixel(code, bool(valid))
+
+    def get(self, x, y=None):
+        """Return the :class:`ArchivePixel` at (x, y), or at flat *x*."""
+        return self._pixel_at(self._position(x, y))
+
+    def __getitem__(self, position):
+        return self._pixel_at(self._position(position))
+
+    def code(self, x, y=None):
+        """Return the source sample code at (x, y)."""
+        return self.get(x, y).code
+
+    def valid(self, x, y=None):
+        """Return whether the source sample at (x, y) is non-transparent."""
+        return self.get(x, y).valid
+
+    def __iter__(self):
+        """Iterate over the index, yielding one list of pixels per row."""
+        if self._file is None:
+            raise ArchiveError("archive index is closed")
+        record = _ArchiveIndexRecord
+        offset = self._data_offset
+        remaining = len(self)
+        while remaining:
+            count = min(remaining, self.width * 64)
+            # Seek to this iterator's own logical offset so that
+            # interleaved lookups on the same index cannot disturb it.
+            self._file.seek(offset)
+            data = self._file.read(count * record.size)
+            if len(data) != count * record.size:
+                raise ArchiveError("short archive index")
+            rows = count // self.width
+            for r in range(rows):
+                offset = r * self.width * record.size
+                pixels = []
+                for x in range(self.width):
+                    code, valid = record.unpack_from(
+                        data, offset + x * record.size)
+                    pixels.append(ArchivePixel(code, bool(valid)))
+                yield pixels
+            offset += len(data)
+            remaining -= rows * self.width
+
+    def rows(self):
+        """Iterate over the index, yielding one list of pixels per row."""
+        return iter(self)
+
+    def close(self):
+        """Close the underlying index file, if this object owns it."""
+        if self._close_file and self._file is not None:
+            self._file.close()
+            self._file = None
+
+    def __del__(self):
+        if self._close_file:
+            self.close()
+
+    def save(self, path):
+        """
+        Write the index to *path* as a sidecar file.
+
+        The format is private to PyPNG, but it records the image
+        dimensions and conversion parameters as well as
+        a three byte record (16-bit source code, valid flag) for each
+        pixel in row-major order.
+        """
+        with open(path, 'wb') as out:
+            self._write_to(out)
+
+    def _write_to(self, out):
+        out.write(_ArchiveIndexHeader.pack(
+            _ArchiveIndexMagic, 1, self.width, self.height,
+            self.source_bitdepth, self.effective_bitdepth,
+            self.mode.encode('ascii'),
+            1 if self.transparent is not None else 0,
+            self.transparent or 0))
+        self._file.seek(self._data_offset)
+        while True:
+            chunk = self._file.read(1 << 20)
+            if not chunk:
+                break
+            out.write(chunk)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
+
+
+def read_archive_index(path):
+    """
+    Read a provenance sidecar written by :meth:`ArchiveIndex.save`.
+    Returns an :class:`ArchiveIndex`.
+    """
+    f = open(path, 'rb')
+    try:
+        header = f.read(_ArchiveIndexHeader.size)
+        if len(header) != _ArchiveIndexHeader.size:
+            raise ArchiveError("short archive index header")
+        (magic, version, width, height,
+         source_bitdepth, effective_bitdepth,
+         mode, has_transparent,
+         transparent) = _ArchiveIndexHeader.unpack(header)
+        if magic != _ArchiveIndexMagic:
+            raise ArchiveError("not a PyPNG archive index")
+        if version != 1:
+            raise ArchiveError("unsupported archive index version")
+        mode = mode.rstrip(b'\x00')
+        if mode not in (b'L', b'LA'):
+            raise ArchiveError("bad archive index mode")
+        if not has_transparent:
+            transparent = None
+        f.seek(_ArchiveIndexHeader.size)
+        body_start = _ArchiveIndexHeader.size
+    except Exception:
+        f.close()
+        raise
+    return ArchiveIndex(
+        width, height, source_bitdepth, effective_bitdepth,
+        mode.decode('ascii'), transparent, f, close_file=True,
+        data_offset=body_start)
+
+
+class Grey8Archive:
+    """
+    Result of :func:`archive_grey8`.
+
+    Attributes:
+
+    width, height
+      Image dimensions.
+    mode
+      ``'L'`` for 8-bit grey with a single transparent value,
+      ``'LA'`` for 8-bit grey with an independent alpha channel.
+    collision
+      True when a normal source sample scaled to the same 8-bit grey
+      level as the transparent source sample.  Such an image must use
+      ``LA`` to keep transparent and valid pixels distinct.
+    transparent
+      The 8-bit transparent grey value for ``L`` output;
+      ``None`` for ``LA`` output (where alpha carries that information).
+    index
+      An :class:`ArchiveIndex` for the source samples.
+    """
+
+    def __init__(self, width, height, mode, collision, transparent,
+                 source_bitdepth, effective_bitdepth, records,
+                 index):
+        self.width = width
+        self.height = height
+        self.mode = mode
+        self.collision = collision
+        self.transparent = transparent
+        self.source_bitdepth = source_bitdepth
+        self.effective_bitdepth = effective_bitdepth
+        self.bitdepth = 8
+        self.alpha = mode == 'LA'
+        self.greyscale = True
+        self.planes = 2 if self.alpha else 1
+        self.size = (width, height)
+        self.index = index
+        self._records = records
+
+    def __iter__(self):
+        """Iterate over the output rows; see :meth:`rows`."""
+        return self.rows()
+
+    def rows(self):
+        """
+        Yield the 8-bit rows of the archive.
+
+        The rows are reconstructed from the temporary record file,
+        so this method may be called more than once and does not
+        require the whole decoded image to be in memory.  Each call
+        starts a fresh pass over the recorded samples.
+        """
+        width = self.width
+        record = _ArchiveIndexRecord
+        records = self._records
+        offset = 0
+        alpha = self.alpha
+        maxval = 2 ** self.effective_bitdepth - 1
+        shift = self.source_bitdepth - self.effective_bitdepth
+
+        def scale(code):
+            return int(round((code >> shift) * 255.0 / maxval))
+
+        while True:
+            # Use this generator's own offset; index lookups may seek the
+            # shared record file in between rows.
+            records.seek(offset)
+            chunk = records.read(record.size * width)
+            if not chunk:
+                return
+            if len(chunk) != record.size * width:
+                raise ArchiveError("short archive record")
+            row = bytearray(width * (2 if alpha else 1))
+            if alpha:
+                for x in range(width):
+                    base = x * record.size
+                    code, valid = record.unpack_from(chunk, base)
+                    row[2 * x] = scale(code)
+                    row[2 * x + 1] = 255 if valid else 0
+            else:
+                for x in range(width):
+                    base = x * record.size
+                    code = record.unpack_from(chunk, base)[0]
+                    row[x] = scale(code)
+            offset += len(chunk)
+            yield row
+
+    def info(self):
+        """Return a dictionary suitable for :class:`Writer`."""
+        info = dict(
+            greyscale=True,
+            alpha=self.alpha,
+            planes=2 if self.alpha else 1,
+            bitdepth=8,
+            size=(self.width, self.height),
+        )
+        if self.mode == 'L' and self.transparent is not None:
+            info['transparent'] = (self.transparent,)
+        return info
+
+    def write(self, out):
+        """Write the archive PNG to the open binary file *out*."""
+        w = Writer(**self.info())
+        w.write(out, self.rows())
+
+    def save(self, path):
+        """Write the archive PNG to *path*."""
+        with open(path, 'wb') as out:
+            self.write(out)
+
+    def tobytes(self):
+        """Return the archive PNG as a ``bytes`` object."""
+        out = io.BytesIO()
+        self.write(out)
+        return out.getvalue()
+
+    def __bytes__(self):
+        return self.tobytes()
+
+    def image(self):
+        """Return a :class:`Image` with a fresh iterator of rows."""
+        return Image(self.rows(), self.info())
+
+    def close(self):
+        """Close the temporary record and index files."""
+        if self._records is not None:
+            self._records.close()
+            self._records = None
+        self.index.close()
+
+    def __del__(self):
+        self.close()
+
+
+def _archive_reader(source):
+    if isinstance(source, Reader):
+        return source
+    if isinstance(source, (bytes, bytearray)):
+        return Reader(bytes=source)
+    if isinstance(source, str) or hasattr(source, '__fspath__'):
+        return Reader(filename=os.fspath(source))
+    if hasattr(source, 'read'):
+        return Reader(file=source)
+    raise TypeError("source must be a Reader, filename, file, or bytes")
+
+
+def archive_grey8(source, out=None, mode='auto', index_path=None):
+    """
+    Archive a greyscale PNG as 8-bit grey (``L``) or grey--alpha (``LA``).
+
+    This is an explicit archive entry point, separate from
+    :meth:`Reader.read` and :meth:`Reader.asDirect`.
+    It is intended for 16-bit greyscale PNGs whose ``sBIT`` chunk
+    declares a smaller effective precision (for example 10 bits),
+    and which use a single ``tRNS`` transparent code.
+    With no ``tRNS`` chunk every source sample is valid and the output
+    is plain 8-bit grey (``L``) with no transparency.
+
+    The source is read once, forwards, row by row.  Each source sample
+    is spooled to a temporary file as a (16-bit code, valid flag) record.
+    Only after the last row has been read, and therefore only once it is
+    known whether an 8-bit collision exists, is the output representation
+    chosen and the PNG written.  The decoded image is never retained in
+    memory.
+
+    Scaling is performed according to the declared effective precision:
+    the source code is first reduced by ``bitdepth - effective_bitdepth``
+    (following the ``sBIT`` semantics used by :meth:`Reader.asDirect`),
+    then rounded to 0..255.  When there is no ``sBIT`` chunk the source
+    is treated as full 16-bit precision (or, in general, the source
+    bitdepth), not as 10-bit.
+
+    *mode* explicitly selects the output form:
+
+    ``'auto'``
+      Use ``L`` with a ``tRNS`` transparent value unless a normal
+      source sample would share its 8-bit grey level with the transparent
+      code, in which case use ``LA`` with an independent alpha channel.
+    ``'L'`` (also ``'grey'``, ``'L8'``)
+      Require single transparent grey output.  Raises :class:`ArchiveError`
+      if a collision makes this lossy for transparency.
+    ``'LA'`` (also ``'alpha'``, ``'LA8'``)
+      Always use grey--alpha output.
+
+    If *out* is an open binary file, the PNG is written there after the
+    source has been scanned successfully, and a :class:`Grey8Archive` is
+    returned.  If *index_path* is given, the positional provenance index
+    is also written as a sidecar file.
+
+    The returned archive's ``index`` maps each pixel position to its
+    original source code and whether the sample is valid
+    (non-transparent).
+    """
+
+    aliases = {
+        'auto': 'auto',
+        'l': 'L', 'l8': 'L', 'grey': 'L', 'gray': 'L',
+        'la': 'LA', 'la8': 'LA', 'alpha': 'LA',
+    }
+    try:
+        selected = aliases[mode.lower()]
+    except (AttributeError, KeyError):
+        raise ArchiveError("unknown archive mode %r" % (mode,))
+
+    reader = _archive_reader(source)
+    reader.preamble()
+
+    if reader.colormap:
+        raise ArchiveError("palette images are not supported")
+    if not reader.greyscale:
+        raise ArchiveError("source is not greyscale")
+    if reader.alpha:
+        raise ArchiveError("source already has an alpha channel")
+    if reader.color_planes != 1:
+        raise ArchiveError("source must have a single grey channel")
+
+    if reader.interlace:
+        # Reader.read() would have to hold the entire deinterlaced image,
+        # which this entry point exists to avoid.
+        raise ArchiveError("interlaced sources are not supported")
+
+    width = reader.width
+    height = reader.height
+    source_bitdepth = reader.bitdepth
+    if source_bitdepth not in (8, 16):
+        raise ArchiveError(
+            "unsupported source bitdepth %d" % source_bitdepth)
+
+    sbit = reader.sbit
+    if sbit:
+        effective_bitdepth = max(struct.unpack('%dB' % len(sbit), sbit))
+    else:
+        effective_bitdepth = source_bitdepth
+    if effective_bitdepth <= 0:
+        raise ArchiveError("invalid sBIT declaration")
+    if effective_bitdepth > source_bitdepth:
+        raise ArchiveError("sBIT declaration exceeds source bitdepth")
+
+    transparent_code = None
+    if reader.transparent is not None:
+        # The tRNS chunk stores a 16-bit value.  PyPNG exposes it
+        # unchanged, even when the source bitdepth is greater than 8.
+        (transparent_code, ) = reader.transparent
+    shift = source_bitdepth - effective_bitdepth
+    maxval = 2 ** effective_bitdepth - 1
+
+    def scale(code):
+        return int(round((code >> shift) * 255.0 / maxval))
+
+    transparent_grey = (scale(transparent_code)
+                        if transparent_code is not None else None)
+
+    # A single columns-by-rows record stream.  Three bytes per pixel.
+    records = tempfile.TemporaryFile()
+    collision = False
+    row_count = 0
+
+    try:
+        _, _, pixels, info = reader.read()
+        if info['planes'] != 1:
+            raise ArchiveError("source must have a single grey channel")
+        if info['bitdepth'] != source_bitdepth:
+            raise ArchiveError("unexpected source bitdepth")
+        for row in pixels:
+            if len(row) != width:
+                raise ArchiveError(
+                    "row %d has %d samples, expected %d"
+                    % (row_count, len(row), width))
+            block = bytearray(width * 3)
+            if transparent_code is None:
+                for x, code in enumerate(row):
+                    base = x * 3
+                    block[base] = code >> 8
+                    block[base + 1] = code & 0xFF
+                    block[base + 2] = 1
+            else:
+                for x, code in enumerate(row):
+                    valid = code != transparent_code
+                    if valid and not collision:
+                        if scale(code) == transparent_grey:
+                            collision = True
+                    base = x * 3
+                    block[base] = code >> 8
+                    block[base + 1] = code & 0xFF
+                    block[base + 2] = 1 if valid else 0
+            records.write(block)
+            row_count += 1
+        if row_count != height:
+            raise ArchiveError(
+                "read %d rows, expected %d" % (row_count, height))
+        records.flush()
+
+        if selected == 'L' and collision:
+            raise ArchiveError(
+                "a valid sample collides with the transparent grey level "
+                "after scaling to 8 bits; use mode='LA'")
+        if selected == 'auto':
+            selected = 'LA' if collision else 'L'
+
+        index = ArchiveIndex(
+            width, height, source_bitdepth, effective_bitdepth,
+            selected, transparent_code, records,
+            close_file=True)
+
+        if selected == 'L':
+            transparent_8 = transparent_grey
+        else:
+            # With alpha, transparency is carried by the alpha channel;
+            # a tRNS chunk must not be written (and would be ambiguous).
+            transparent_8 = None
+
+        archive = Grey8Archive(
+            width, height, selected, collision, transparent_8,
+            source_bitdepth, effective_bitdepth, records, index)
+
+        if index_path is not None:
+            index.save(index_path)
+        if out is not None:
+            if isinstance(out, str) or hasattr(out, '__fspath__'):
+                archive.save(os.fspath(out))
+            else:
+                archive.write(out)
+        return archive
+    except Exception:
+        records.close()
+        raise
 
 
 def decompress(data_blocks):
@@ -2345,7 +2903,6 @@ def binary_stdout():
     # On Windows the C runtime file orientation needs changing.
     if sys.platform == "win32":
         import msvcrt
-        import os
         msvcrt.setmode(sys.stdout.fileno(), os.O_BINARY)
 
     return stdout

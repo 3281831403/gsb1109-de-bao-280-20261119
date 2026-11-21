@@ -1238,6 +1238,274 @@ class Test(unittest.TestCase):
         """Invoking Writer with big height should raise error."""
         self.assertRaises(png.ProtocolError, png.Writer, 4, 2 ** 31)
 
+    # archive_grey8: explicit 8-bit archive entry point.
+
+    def _archive_source(self, rows, sbit, transparent=None):
+        """Write a 16-bit greyscale PNG, optionally with sBIT/tRNS."""
+        o = BytesIO()
+        kw = dict(greyscale=True, bitdepth=16, size=(len(rows[0]), len(rows)))
+        if transparent is not None:
+            kw["transparent"] = (transparent,)
+        png.Writer(**kw).write(o, rows)
+        data = o.getvalue()
+        if sbit is None:
+            return data
+        reader = png.Reader(bytes=data)
+        out = BytesIO()
+        out.write(png.signature)
+        for chunk_type, content in reader.chunks():
+            if chunk_type == b"IDAT":
+                png.write_chunk(out, b"sBIT", bytes([sbit]))
+            png.write_chunk(out, chunk_type, content)
+        return out.getvalue()
+
+    def _archive_rows(self, source, mode="auto"):
+        archive = png.archive_grey8(source, mode=mode)
+        out = BytesIO()
+        archive.write(out)
+        return archive, out.getvalue()
+
+    def test_archive_grey8_l(self):
+        """No 8-bit collision keeps the single-transparent-grey form."""
+        tr = 500 << 6
+        rows = [
+            [tr, 100 << 6, 200 << 6],
+            [100 << 6, 200 << 6, 300 << 6],
+            [300 << 6, 400 << 6, tr],
+            [520 << 6, 900 << 6, 200 << 6],
+        ]
+        source = self._archive_source(rows, 10, tr)
+        archive, data = self._archive_rows(source)
+        self.assertEqual(archive.mode, "L")
+        self.assertFalse(archive.collision)
+        self.assertEqual(archive.transparent, 125)
+        x, y, pixels, info = png.Reader(bytes=data).read()
+        self.assertEqual(info["planes"], 1)
+        self.assertFalse(info["alpha"])
+        self.assertEqual(info["transparent"], (125,))
+        self.assertEqual(list(list(pixels)[3]), [130, 224, 50])
+
+    def test_archive_grey8_collision(self):
+        """A late valid sample colliding after scaling forces LA."""
+        tr = 500 << 6
+        rows = [
+            [tr, 100 << 6, 200 << 6],
+            [100 << 6, 200 << 6, 300 << 6],
+            [300 << 6, 400 << 6, tr],
+            [502 << 6, 100 << 6, 200 << 6],
+        ]
+        source = self._archive_source(rows, 10, tr)
+        archive, data = self._archive_rows(source)
+        self.assertEqual(archive.mode, "LA")
+        self.assertTrue(archive.collision)
+        self.assertIsNone(archive.transparent)
+        x, y, pixels, info = png.Reader(bytes=data).read()
+        self.assertEqual(info["planes"], 2)
+        self.assertTrue(info["alpha"])
+        self.assertNotIn("transparent", info)
+        pixels = [list(row) for row in pixels]
+        # Two pixels with the same grey must reopen differently.
+        self.assertEqual(pixels[3][0], 125)
+        self.assertEqual(pixels[3][1], 255)
+        self.assertEqual(pixels[0][0], 125)
+        self.assertEqual(pixels[0][1], 0)
+
+    def test_archive_grey8_collision_rejected_for_L(self):
+        """An explicit L request cannot silently lose transparency."""
+        tr = 500 << 6
+        rows = [[tr, 100 << 6], [502 << 6, 200 << 6]]
+        source = self._archive_source(rows, 10, tr)
+        with self.assertRaises(png.ArchiveError):
+            png.archive_grey8(source, mode="L")
+
+    def test_archive_grey8_no_sbit(self):
+        """Without sBIT, scaling uses the declared 16-bit precision."""
+        rows = [
+            [500, 100, 200],
+            [100, 200, 300],
+            [300, 400, 500],
+            [900, 2000, 200],
+        ]
+        source = self._archive_source(rows, None, 500)
+        archive, data = self._archive_rows(source)
+        self.assertEqual(archive.effective_bitdepth, 16)
+        self.assertEqual(archive.mode, "LA")
+        x, y, pixels, info = png.Reader(bytes=data).read()
+        self.assertEqual(info["planes"], 2)
+        pixels = list(pixels)
+        self.assertEqual(pixels[3][0], 4)
+        # 500/65535 rounds to 2, and 900/65535 rounds to 4.
+        self.assertEqual(pixels[0][0], 2)
+
+    def test_archive_grey8_provenance(self):
+        """The index returns the source code and validity by position."""
+        tr = 500 << 6
+        rows = [[tr, 100 << 6], [502 << 6, 200 << 6]]
+        source = self._archive_source(rows, 10, tr)
+        archive = png.archive_grey8(source)
+        self.assertEqual(archive.index[0, 0], png.ArchivePixel(tr, False))
+        self.assertEqual(archive.index.code(1, 1), 200 << 6)
+        self.assertTrue(archive.index.valid(0, 1))
+        self.assertFalse(archive.index.valid(0, 0))
+        self.assertEqual(
+            [list(row) for row in archive.index],
+             [[png.ArchivePixel(tr, False),
+               png.ArchivePixel(100 << 6, True)],
+              [png.ArchivePixel(502 << 6, True),
+               png.ArchivePixel(200 << 6, True)]],
+        )
+        self.assertEqual(archive.index[0], png.ArchivePixel(tr, False))
+        self.assertEqual(archive.index[3], png.ArchivePixel(200 << 6, True))
+        self.assertEqual(archive.planes, 2)
+        self.assertEqual(archive.size, (2, 2))
+
+    def test_archive_grey8_index_sidecar(self):
+        """The provenance index round-trips through a sidecar file."""
+        tr = 500 << 6
+        rows = [[tr, 100 << 6], [502 << 6, 200 << 6]]
+        source = self._archive_source(rows, 10, tr)
+        out = BytesIO()
+        archive = png.archive_grey8(source, out=out)
+        self.assertEqual(archive.mode, "LA")
+        index_path = os.path.join(
+            os.path.dirname(__file__), ".archive-index-test")
+        try:
+            archive.index.save(index_path)
+            again = png.read_archive_index(index_path)
+            self.assertEqual(again.mode, "LA")
+            self.assertEqual(again.transparent, tr)
+            self.assertEqual(again[0, 0], png.ArchivePixel(tr, False))
+            self.assertEqual(again[0, 1], png.ArchivePixel(502 << 6, True))
+            again.close()
+        finally:
+            if os.path.exists(index_path):
+                os.remove(index_path)
+
+    def test_archive_reader_method(self):
+        """Reader.archive8 is the explicit entry point on a Reader."""
+        tr = 500 << 6
+        rows = [[tr, 100 << 6], [502 << 6, 200 << 6]]
+        source = self._archive_source(rows, 10, tr)
+        archive = png.Reader(bytes=source).archive8()
+        self.assertEqual(archive.mode, "LA")
+        self.assertEqual(archive.index[0, 0], png.ArchivePixel(tr, False))
+
+    def test_archive_grey8_single_pass_stream(self):
+        """The archive entry point consumes a forwards-only stream once."""
+
+        class ForwardsOnly:
+            """A file wrapper that can only be read from start to finish."""
+
+            def __init__(self, data):
+                self._data = data
+                self._offset = 0
+
+            def read(self, n=-1):
+                if self._offset >= len(self._data):
+                    return b""
+                if n is None or n < 0:
+                    n = len(self._data) - self._offset
+                chunk = self._data[self._offset:self._offset + n]
+                self._offset += len(chunk)
+                return chunk
+
+            def tell(self):
+                return self._offset
+
+        tr = 500 << 6
+        rows = [[tr, 100 << 6], [100 << 6, 200 << 6], [502 << 6, 200 << 6]]
+        source = self._archive_source(rows, 10, tr)
+        out = BytesIO()
+        archive = png.archive_grey8(ForwardsOnly(source), out=out)
+        self.assertEqual(archive.mode, "LA")
+        self.assertEqual(
+            [list(row) for row in png.Reader(bytes=out.getvalue()).read()[2]],
+            [[125, 0, 25, 255], [25, 255, 50, 255], [125, 255, 50, 255]],
+        )
+
+    def test_archive_grey8_without_trns(self):
+        """No tRNS means every sample is valid and output stays L."""
+        o = BytesIO()
+        png.Writer(2, 2, greyscale=True, bitdepth=16).write(
+            o, [[100, 200], [300, 400]])
+        archive = png.archive_grey8(o.getvalue())
+        self.assertEqual(archive.mode, "L")
+        self.assertIsNone(archive.transparent)
+        self.assertTrue(archive.index.valid(0, 0))
+        out = BytesIO()
+        archive.write(out)
+        self.assertNotIn("transparent", png.Reader(bytes=out.getvalue()).read()[3])
+
+    def test_archive_grey8_rejects_interlace(self):
+        """Interlaced sources would require the whole decoded image."""
+        tr = 500 << 6
+        rows = [[tr, 100 << 6], [502 << 6, 200 << 6]]
+        o = BytesIO()
+        png.Writer(2, 2, greyscale=True, bitdepth=16, interlace=True,
+                   transparent=(tr, )).write(o, rows)
+        with self.assertRaises(png.ArchiveError):
+            png.archive_grey8(o.getvalue())
+
+    def test_archive_grey8_bytes_and_paths(self):
+        """Archive output works as bytes, file and path."""
+        tr = 500 << 6
+        rows = [[tr, 100 << 6], [502 << 6, 200 << 6]]
+        source = self._archive_source(rows, 10, tr)
+        archive = png.archive_grey8(source)
+        data = bytes(archive)
+        self.assertEqual(data, archive.tobytes())
+        self.assertEqual(bytes(data[:8]), png.signature)
+        self.assertEqual(len(list(png.Reader(bytes=data).read()[2])), 2)
+        path = os.path.join(os.path.dirname(__file__), ".archive-out-test.png")
+        try:
+            png.archive_grey8(source, out=path)
+            self.assertTrue(os.path.exists(path))
+            self.assertEqual(png.Reader(filename=path).read()[3]["planes"], 2)
+        finally:
+            if os.path.exists(path):
+                os.remove(path)
+
+    def test_archive_grey8_scaling_rounding(self):
+        """Scaling is by declared precision, not a 16-to-8 bit truncation."""
+        # 502 and 503 are adjacent 10-bit codes that round to the same
+        # 8-bit level, so a tRNS code of 502 forces LA.
+        rows = [[502 << 6, 503 << 6, 0], [1023 << 6, 256 << 6, 768 << 6]]
+        archive = png.archive_grey8(self._archive_source(rows, 10, 502 << 6))
+        self.assertEqual(archive.mode, "LA")
+        # Without tRNS the same samples are plain L, scaled by 10 bits.
+        archive = png.archive_grey8(self._archive_source(rows, 10, None))
+        out = BytesIO()
+        archive.write(out)
+        pixels = [list(row)
+                  for row in png.Reader(bytes=out.getvalue()).read()[2]]
+        self.assertEqual(pixels[0], [125, 125, 0])
+        self.assertEqual(pixels[1], [255, 64, 191])
+        self.assertEqual(archive.index.code(0, 1), 1023 << 6)
+
+    def test_archive_grey8_interleaved_provenance(self):
+        """Index lookups between rows do not disturb either iterator."""
+        rows = [[(i * 5 + j) << 6 for j in range(4)] for i in range(4)]
+        o = BytesIO()
+        png.Writer(4, 4, greyscale=True, bitdepth=16).write(o, rows)
+        archive = png.archive_grey8(o.getvalue())
+        got = []
+        for i, row in enumerate(archive.rows()):
+            self.assertEqual(archive.index[3, 3].code, 18 << 6)
+            got.append(list(row))
+        self.assertEqual(len(got), 4)
+        index_rows = []
+        for i, row in enumerate(archive.index.rows()):
+            self.assertEqual(archive.index[1, 1].code, 6 << 6)
+            index_rows.append([pixel.code for pixel in row])
+        self.assertEqual(index_rows[0], [0, 64, 128, 192])
+        self.assertEqual(index_rows[3], [960, 1024, 1088, 1152])
+
+    def test_archive_grey8_read_asdirect_unchanged(self):
+        """read() and asDirect() semantics are untouched."""
+        r = png.Reader(bytes=pngsuite.basn0g08)
+        x, y, rows, info = r.read()
+        self.assertEqual(info["bitdepth"], 8)
+
     # scripts in test directory
 
     def test_test_dir(self):

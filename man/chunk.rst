@@ -77,7 +77,11 @@ Ignored when reading.  Not generated.
 
 When reading a PNG image the ``sBIT`` chunk will make PyPNG rescale the
 pixel values so that they all have the width implied by the ``sBIT``
-chunk.  It is possible for a PNG image to have an ``sBIT`` chunk that
+chunk.
+The :func:`png.archive_grey8` entry point uses the same declared
+precision when scaling a 16-bit greyscale image to 8 bits; if there is
+no ``sBIT`` chunk it treats the source as full 16-bit precision.
+It is possible for a PNG image to have an ``sBIT`` chunk that
 specifies 3 different values for the significant bits in each of the 3
 colour channels.  In this case PyPNG only uses the largest value.  When
 writing a PNG image, an ``sBIT`` chunk will be generated if need
