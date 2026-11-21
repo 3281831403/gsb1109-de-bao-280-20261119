@@ -1889,6 +1889,222 @@ class Reader:
         pixel = array(arraycode, itertools.chain(*pixel))
         return x, y, pixel, info
 
+    def read_window(self, tl, br, lenient=False):
+        """
+        Read only the rectangular window with opposite corners at
+        *tl* and *br* (each an ``(x, y)`` pair, with ``(0, 0)`` the
+        top-left as in ImageMagick).
+
+        Returns ``(width, height, rows, info)`` where *rows* yields,
+        for each image row from ``tl[1]`` to ``br[1] - 1``, a fresh
+        sequence holding the raw stored sample values for columns
+        ``tl[0]`` to ``br[0] - 1`` (one value per pixel per plane, in
+        row order).  Each row is a ``bytearray`` for bit depths up to
+        8 and an :class:`array.array` of unsigned shorts for 16-bit.
+        For sub-byte images the packed samples are unpacked to their
+        stored values (0 to ``2**bitdepth - 1``);
+        no rescaling or palette conversion is ever performed, so
+        ``info['bitdepth']`` is the bit depth stored in the ``IHDR``
+        chunk and the values are never converted to display values.
+
+        Only the scanlines needed to reconstruct the window are
+        decoded.  Filtering is undone over whole scanlines because the
+        PNG filters may reference the preceding scanline or preceding
+        pixel, but those out-of-window samples are not yielded and are
+        discarded row by row, so the full decoded image is never held
+        in memory.  For an interlaced image each Adam7 pass is read in
+        file order and only the window pixels are retained; pixels from
+        other passes are never spliced into a window coordinate.
+
+        The input stream is read at most once.
+
+        The :meth:`read` method semantics are unchanged; this method is
+        a separate, more memory-frugal path for reading part of an
+        image.
+        """
+
+        left, top = tl
+        right, bottom = br
+        self.preamble(lenient=lenient)
+        if not (0 <= left < right <= self.width and
+                0 <= top < bottom <= self.height):
+            raise ValueError(
+                "window (%r, %r) is outside the %d x %d image"
+                % (tl, br, self.width, self.height))
+
+        def iteridat():
+            """Iterator that yields all the ``IDAT`` chunks as strings."""
+            while True:
+                type, data = self.chunk(lenient=lenient)
+                if type == b'IEND':
+                    break
+                if type != b'IDAT':
+                    continue
+                yield data
+
+        raw = decompress(iteridat())
+        if self.interlace:
+            rows = self._iter_interlaced_window(
+                raw, left, top, right, bottom)
+        else:
+            rows = self._iter_straight_window(
+                raw, left, top, right, bottom)
+
+        info = dict()
+        for attr in 'greyscale alpha planes bitdepth interlace'.split():
+            info[attr] = getattr(self, attr)
+        info['size'] = (right - left, bottom - top)
+        for attr in 'gamma transparent background'.split():
+            a = getattr(self, attr, None)
+            if a is not None:
+                info[attr] = a
+        if getattr(self, 'x_pixels_per_unit', None):
+            info['physical'] = Resolution(self.x_pixels_per_unit,
+                                          self.y_pixels_per_unit,
+                                          self.unit_is_meter)
+        if self.plte:
+            info['palette'] = self.palette()
+        return right - left, bottom - top, rows, info
+
+    def _window_values(self, recon, left, right):
+        """Extract the window samples for one scanline.
+
+        *recon* is a reconstructed (filter undone) row of packed
+        bytes.  Returns a fresh sequence of raw stored sample values
+        covering pixel columns *left* to *right* - 1, for all of this
+        image's planes (a ``bytearray`` at up to 8 bits, an
+        :class:`array.array` of unsigned shorts at 16 bits).
+        Sub-byte samples are unpacked without including the
+        neighbouring nibble (or other samples) that share a byte with
+        a window edge pixel.
+        """
+
+        if self.bitdepth >= 8:
+            start = left * self.planes * (self.bitdepth // 8)
+            stop = right * self.planes * (self.bitdepth // 8)
+            if self.bitdepth == 8:
+                return bytearray(recon[start:stop])
+            return array('H',
+                         struct.unpack('!%dH' % ((stop - start) // 2),
+                                       recon[start:stop]))
+
+        assert self.bitdepth < 8
+        spb = 8 // self.bitdepth
+        mask = 2 ** self.bitdepth - 1
+        planes = self.planes
+        first_sample = left * planes
+        end_sample = right * planes
+        values = bytearray()
+        # Index of the byte that holds the first sample of interest.
+        byte_index = first_sample // spb
+        # Sample position (high to low) within that byte of the first
+        # sample of interest.
+        shift = self.bitdepth * (
+            spb - 1 - (first_sample % spb))
+        sample_no = first_sample
+        while sample_no < end_sample:
+            o = recon[byte_index]
+            while shift >= 0 and sample_no < end_sample:
+                values.append(mask & (o >> shift))
+                shift -= self.bitdepth
+                sample_no += 1
+            byte_index += 1
+            shift = 8 - self.bitdepth
+        return values
+
+    def _iter_straight_window(self, byte_blocks, left, top, right, bottom):
+        """Yield window rows from a straightlaced (non-interlaced) image.
+
+        Every scanline is reconstructed so that filters which depend on
+        the preceding scanline or the preceding byte are undone
+        correctly, but only rows inside the window produce output and
+        only the window columns are retained.
+        """
+
+        rb = self.row_bytes
+        buffered = bytearray()
+        # The previous (reconstructed) scanline; None on the first line.
+        recon = None
+        row_number = 0
+        for some_bytes in byte_blocks:
+            buffered.extend(some_bytes)
+            while len(buffered) >= rb + 1:
+                filter_type = buffered[0]
+                scanline = buffered[1: rb + 1]
+                del buffered[: rb + 1]
+                recon = self.undo_filter(filter_type, scanline, recon)
+                if top <= row_number < bottom:
+                    yield self._window_values(recon, left, right)
+                row_number += 1
+        if len(buffered) != 0:
+            raise FormatError('Wrong size for decompressed IDAT chunk.')
+        assert len(buffered) == 0
+
+    def _iter_interlaced_window(self, byte_blocks, left, top, right,
+                                bottom):
+        """Yield window rows from an Adam7 interlaced image.
+
+        Each pass is reconstructed independently (a pass's filters only
+        reference earlier scanlines within the same reduced image).  The
+        window samples gathered from every pass are placed at their true
+        image coordinates, so samples from another pass can never be
+        spliced into the wrong coordinate.  Only window pixels and the
+        per-pass state needed to undo filtering are held in memory.
+        """
+
+        planes = self.planes
+        width = right - left
+        typecode = 'BH'[self.bitdepth > 8]
+        window = [array(typecode, [0]) * (width * planes)
+                  for _ in range(bottom - top)]
+        buffered = bytearray()
+        for lines in adam7_generate(self.width, self.height):
+            # Previous reconstructed scanline within this pass.
+            recon = None
+            for x, y, xstep in lines:
+                # Pixels per row in this reduced pass image.
+                ppr = int(math.ceil((self.width - x) / float(xstep)))
+                row_size = int(math.ceil(self.psize * ppr))
+                needed = row_size + 1
+                while len(buffered) < needed:
+                    try:
+                        block = next(byte_blocks)
+                    except StopIteration:
+                        break
+                    buffered.extend(block)
+                if len(buffered) < needed:
+                    raise FormatError(
+                        'Wrong size for decompressed IDAT chunk.')
+                filter_type = buffered[0]
+                scanline = buffered[1: needed]
+                del buffered[: needed]
+                recon = self.undo_filter(filter_type, scanline, recon)
+                if not (top <= y < bottom):
+                    continue
+                # First and last pixel columns of this pass row that
+                # fall inside the window.
+                if x >= right:
+                    continue
+                first = max(left, x)
+                # Round the first window column up to a pixel column
+                # actually present in this pass.
+                first += ((x - first) % xstep)
+                if first >= right:
+                    continue
+                flat = array(typecode,
+                             self._bytes_to_values(recon, width=ppr))
+                row = window[y - top]
+                for image_x in range(first, right, xstep):
+                    pass_index = (image_x - x) // xstep
+                    out_index = (image_x - left) * planes
+                    row[out_index: out_index + planes] = \
+                        flat[pass_index * planes:
+                             (pass_index + 1) * planes]
+        if len(buffered) != 0:
+            raise FormatError('Wrong size for decompressed IDAT chunk.')
+        for row in window:
+            yield row
+
     def palette(self, alpha='natural'):
         """
         Returns a palette that is a sequence of 3-tuples or 4-tuples,
