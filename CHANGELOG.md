@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### New Features
+
+- **Declarative INSERT ... SELECT mappings** - `insert_select_mapping` maps target columns to the outputs a source query exposes. `SourceOutput` selects an output by name, by name and occurrence, or by position, so duplicate output names are disambiguated. `InsertColumn.null` writes an explicit SQL `NULL`, unmapped columns fall back to the database default, and required columns raise `MissingRequiredColumn` when the query is rendered. Ambiguous names raise `AmbiguousSourceOutput` naming every matching source position.
+
 ## v0.50.0 (2025-01-14)
 
 ### New Features

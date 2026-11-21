@@ -67,12 +67,18 @@ from pypika.enums import (
 
 # noinspection PyUnresolvedReferences
 from pypika.queries import (
+    INSERT_NULL,
     AliasedQuery,
     Column,
     Database,
+    InsertColumn,
+    InsertSelectMapping,
     Query,
     Schema,
+    SourceColumns,
+    SourceOutput,
     Table,
+    source_output,
 )
 from pypika.queries import (
     make_columns as Columns,
@@ -109,10 +115,13 @@ from pypika.terms import (
 
 # noinspection PyUnresolvedReferences
 from pypika.utils import (
+    AmbiguousSourceOutput,
     CaseException,
     FunctionException,
     GroupingException,
+    InsertSelectException,
     JoinException,
+    MissingRequiredColumn,
     QueryException,
     RollupException,
     SetOperationException,
@@ -148,6 +157,12 @@ __all__ = (
     'Tables',
     'Columns',
     'table_class',
+    'SourceOutput',
+    'SourceColumns',
+    'source_output',
+    'InsertColumn',
+    'InsertSelectMapping',
+    'INSERT_NULL',
     'Array',
     'Bracket',
     'Case',
@@ -177,6 +192,9 @@ __all__ = (
     'RollupException',
     'SetOperationException',
     'FunctionException',
+    'InsertSelectException',
+    'AmbiguousSourceOutput',
+    'MissingRequiredColumn',
     'NULL',
     'SYSTEM_TIME',
 )

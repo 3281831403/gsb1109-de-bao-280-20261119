@@ -1,11 +1,16 @@
+import sqlite3
 import unittest
 
 from pypika import (
+    INSERT_NULL,
     AliasedQuery,
     Case,
+    InsertColumn,
+    InsertSelectMapping,
     MySQLQuery,
     PostgreSQLQuery,
     Query,
+    SourceOutput,
     Table,
     Tables,
 )
@@ -13,7 +18,7 @@ from pypika import Field as F
 from pypika import functions as fn
 from pypika.functions import Avg, Cast
 from pypika.terms import Values
-from pypika.utils import QueryException
+from pypika.utils import AmbiguousSourceOutput, InsertSelectException, MissingRequiredColumn, QueryException
 
 __author__ = "Timothy Heys"
 __email__ = "theys@kayak.com"
@@ -880,3 +885,323 @@ class ReplaceTests(unittest.TestCase):
         query = Query.into(self.table_abc).replace(Query.from_(self.table_def).select("f1", "f2"))
         expected_output = 'REPLACE INTO "abc" VALUES ((SELECT "f1","f2" FROM "efg"))'
         self.assertEqual(str(query), expected_output)
+
+
+class InsertSelectMappingTests(unittest.TestCase):
+    """Declarative target-to-source mapping for INSERT ... SELECT.
+
+    The source is a query merging several files. It exposes two outputs named
+    ``id`` (a receipt number and a file line number) plus a business field named
+    like the target's generated ingestion batch.
+    """
+
+    target = Table("target")
+    files = Tables("file_a", "file_b")
+
+    def source_query(self, order="receipt_first"):
+        file_a, file_b = self.files
+        columns = {
+            "receipt_first": (file_a.id, file_a.id_line.as_("id"), file_a.batch),
+            "batch_first": (file_a.batch, file_a.id_line.as_("id"), file_a.id),
+        }[order]
+        other = {
+            "receipt_first": (file_b.id, file_b.id_line.as_("id"), file_b.batch),
+            "batch_first": (file_b.batch, file_b.id_line.as_("id"), file_b.id),
+        }[order]
+        return Query.from_(file_a).select(*columns).union_all(Query.from_(file_b).select(*other))
+
+    def mapped_query(self, order="receipt_first", **mapping):
+        return (
+            Query.into(self.target)
+            .from_(self.source_query(order))
+            .insert_select_mapping(
+                InsertColumn("biz_no", SourceOutput("id", occurrence=0)),
+                InsertColumn.null("remark"),
+                **mapping,
+            )
+        )
+
+    def test_maps_receipt_output_and_leaves_batch_to_database_default(self):
+        sql = str(self.mapped_query())
+
+        self.assertIn('INSERT INTO "target" ("biz_no","remark")', sql)
+        self.assertIn('SELECT "sq0"."id",null FROM', sql)
+        # Only the mapped projection is read from the merged source; the
+        # source's same-named business column cannot become the INSERT target.
+        self.assertIn('SELECT "id" "id","id_line" "id_1","batch" "batch" FROM "file_a"', sql)
+
+    def test_explicit_null_renders_sql_null(self):
+        sql = str(self.mapped_query())
+
+        self.assertIn(",null FROM", sql)
+        self.assertNotIn("NULL", sql)
+
+    def test_occurrence_disambiguates_duplicate_source_names(self):
+        receipt = self.mapped_query()
+        line = (
+            Query.into(self.target)
+            .from_(self.source_query())
+            .insert_select_mapping(
+                InsertColumn("biz_no", SourceOutput("id", occurrence=1)),
+                InsertColumn.null("remark"),
+            )
+        )
+
+        self.assertIn('SELECT "sq0"."id",null', str(receipt))
+        self.assertIn('SELECT "sq0"."id_1",null', str(line))
+
+    def test_same_output_by_position_after_projection_reorder(self):
+        receipt_first = self.mapped_query("receipt_first")
+        batch_first = (
+            Query.into(self.target)
+            .from_(self.source_query("batch_first"))
+            .insert_select_mapping(
+                InsertColumn("biz_no", SourceOutput(position=2)),
+                InsertColumn.null("remark"),
+            )
+        )
+
+        # The receipt output stays at position 2 after the reorder, so the
+        # position based mapping still selects the same physical output.
+        self.assertIn('SELECT "id" "id","id_line" "id_1","batch" "batch" FROM "file_a"', str(receipt_first))
+        self.assertIn('SELECT "batch" "batch","id_line" "id","id" "id_2" FROM "file_a"', str(batch_first))
+        self.assertIn('SELECT "sq0"."id_2",null', str(batch_first))
+
+    def test_ambiguous_name_reports_both_source_positions(self):
+        query = (
+            Query.into(self.target)
+            .from_(self.source_query())
+            .insert_select_mapping(InsertColumn("biz_no", "id"), InsertColumn.null("remark"))
+        )
+
+        with self.assertRaises(AmbiguousSourceOutput) as error:
+            str(query)
+        message = str(error.exception)
+        self.assertIn("position 1", message)
+        self.assertIn("position 2", message)
+
+    def test_missing_required_column_is_reported_before_writing(self):
+        query = (
+            Query.into(self.target)
+            .from_(self.source_query())
+            .insert_select_mapping(
+                InsertColumn("biz_no", SourceOutput("id", occurrence=0)),
+                required=["biz_no", "remark"],
+            )
+        )
+
+        with self.assertRaises(MissingRequiredColumn) as error:
+            str(query)
+        self.assertIn("remark", str(error.exception))
+
+    def test_other_source_columns_do_not_leak_into_generated_batch(self):
+        for order in ("receipt_first", "batch_first"):
+            with self.subTest(order=order):
+                sql = str(self.mapped_query(order))
+                insert_columns = sql.split("(", 1)[1].split(")", 1)[0]
+                self.assertNotIn("batch", insert_columns)
+
+    def test_mapping_by_dict_and_plain_names(self):
+        by_dict = (
+            Query.into(self.target)
+            .from_(self.source_query())
+            .insert_select_mapping(
+                {"column": "biz_no", "source": "id", "occurrence": 0},
+                {"column": "remark", "null": True},
+            )
+        )
+        self.assertEqual(str(self.mapped_query()), str(by_dict))
+
+    def test_mapping_against_in_query_projection(self):
+        file_a = self.files[0]
+        query = (
+            Query.into(self.target)
+            .from_(file_a)
+            .select(file_a.id, file_a.id_line.as_("id"), file_a.batch)
+            .insert_select_mapping(
+                InsertColumn("biz_no", SourceOutput("id", occurrence=0)),
+                InsertColumn.null("remark"),
+            )
+        )
+
+        self.assertEqual(
+            'INSERT INTO "target" ("biz_no","remark") SELECT "id",null FROM "file_a"',
+            str(query),
+        )
+
+    def test_plain_union_uses_only_exposed_top_level_outputs(self):
+        file_a, file_b = self.files
+        source = Query.from_(file_a).select(file_a.id).union_all(
+            Query.from_(file_b).select(file_b.id_line.as_("receipt_no"))
+        )
+
+        query = (
+            Query.into(self.target)
+            .from_(source)
+            .insert_select_mapping(InsertColumn("biz_no", "receipt_no"), InsertColumn.null("remark"))
+        )
+        with self.assertRaises(InsertSelectException):
+            str(query)
+
+        by_position = (
+            Query.into(self.target)
+            .from_(source)
+            .insert_select_mapping(InsertColumn("biz_no", SourceOutput(position=0)), InsertColumn.null("remark"))
+        )
+        self.assertIn("SELECT", str(by_position))
+
+    def test_positional_columns_insert_select_is_unchanged(self):
+        file_a = self.files[0]
+        query = (
+            Query.into(self.target)
+            .columns(self.target.biz_no, self.target.remark)
+            .from_(file_a)
+            .select(file_a.id, file_a.id_line)
+        )
+
+        self.assertEqual(
+            'INSERT INTO "target" ("biz_no","remark") SELECT "id","id_line" FROM "file_a"',
+            str(query),
+        )
+
+    def test_mapping_executes_in_sqlite_with_default_and_null(self):
+        connection = sqlite3.connect(":memory:")
+        self.addCleanup(connection.close)
+        connection.execute(
+            "CREATE TABLE target (biz_no TEXT NOT NULL, remark TEXT, batch INTEGER DEFAULT 42)"
+        )
+        connection.executescript(
+            """
+            CREATE TABLE file_a (id TEXT, id_line INTEGER, batch TEXT);
+            CREATE TABLE file_b (id TEXT, id_line INTEGER, batch TEXT);
+            INSERT INTO file_a VALUES ('R1', 11, 'B1');
+            INSERT INTO file_b VALUES ('R1', 12, 'B1');
+            """
+        )
+        connection.execute(str(self.mapped_query()))
+
+        rows = connection.execute("SELECT biz_no, remark, batch FROM target ORDER BY rowid").fetchall()
+        self.assertEqual([("R1", None, 42), ("R1", None, 42)], rows)
+
+    def test_reordered_projection_position_and_occurrence_differ(self):
+        file_a, _ = self.files
+        source = Query.from_(file_a).select(
+            file_a.batch,
+            file_a.id_line.as_("id"),
+            file_a.id,
+        )
+        by_position = (
+            Query.into(self.target)
+            .from_(source)
+            .insert_select_mapping(
+                InsertColumn("biz_no", SourceOutput(position=2)),
+                InsertColumn.null("remark"),
+            )
+        )
+        by_occurrence = (
+            Query.into(self.target)
+            .from_(source)
+            .insert_select_mapping(
+                InsertColumn("biz_no", SourceOutput("id", occurrence=1)),
+                InsertColumn.null("remark"),
+            )
+        )
+
+        # Position 2 is the receipt output; the second ``id`` output is the
+        # file line number. The two selectors must not be conflated.
+        self.assertIn('SELECT "sq0"."id_2",null', str(by_position))
+        self.assertIn('SELECT "sq0"."id_2",null', str(by_occurrence))
+        self.assertEqual(str(by_position), str(by_occurrence))
+
+    def test_explicit_source_mapping(self):
+        source = self.source_query()
+        query = (
+            Query.into(self.target)
+            .insert_select_mapping(
+                InsertColumn("biz_no", SourceOutput("id", occurrence=0)),
+                InsertColumn.null("remark"),
+                source=source,
+            )
+        )
+
+        self.assertIn('INSERT INTO "target" ("biz_no","remark") SELECT "src"."id",null FROM', str(query))
+        self.assertIn('SELECT "id" "id","id_line" "id_1","batch" "batch" FROM "file_a"', str(query))
+
+    def test_bare_table_source_cannot_name_duplicate_outputs(self):
+        file_a = self.files[0]
+        query = (
+            Query.into(self.target)
+            .from_(file_a)
+            .select(file_a.id, file_a.id_line.as_("id"))
+            .insert_select_mapping(
+                InsertColumn("biz_no", "id"),
+                InsertColumn.null("remark"),
+            )
+        )
+
+        with self.assertRaises(AmbiguousSourceOutput):
+            str(query)
+
+    def test_required_column_marked_on_entry(self):
+        query = (
+            Query.into(self.target)
+            .from_(self.source_query())
+            .insert_select_mapping(InsertColumn("biz_no", SourceOutput("id", occurrence=0)))
+        )
+        query._insert_select_mapping = query._insert_select_mapping.require("remark")
+
+        with self.assertRaises(MissingRequiredColumn):
+            str(query)
+
+    def test_mapping_is_renderable_repeatedly(self):
+        query = self.mapped_query()
+        first = str(query)
+
+        self.assertEqual(first, str(query))
+
+    def test_rendering_does_not_mutate_the_merged_source(self):
+        source = self.source_query()
+        before = str(source)
+
+        str(
+            Query.into(self.target)
+            .from_(source)
+            .insert_select_mapping(
+                InsertColumn("biz_no", SourceOutput("id", occurrence=0)),
+                InsertColumn.null("remark"),
+            )
+        )
+
+        self.assertEqual(before, str(source))
+
+    def test_target_map_dict_shorthand(self):
+        query = (
+            Query.into(self.target)
+            .from_(self.source_query())
+            .insert_select_mapping({"biz_no": SourceOutput("id", occurrence=0), "remark": None})
+        )
+
+        self.assertEqual(str(self.mapped_query()), str(query))
+
+    def test_alternative_column_spellings(self):
+        expected = str(self.mapped_query())
+        after = (
+            Query.into(self.target)
+            .from_(self.source_query())
+            .insert_select_mapping(
+                InsertColumn.output("biz_no", "id", occurrence=0),
+                InsertColumn.null("remark"),
+            )
+        )
+        self.assertEqual(expected, str(after))
+
+    def test_column_requires_source_name(self):
+        with self.assertRaises(InsertSelectException):
+            str(
+                Query.into(self.target)
+                .from_(self.source_query())
+                .insert_select_mapping(
+                    InsertColumn("biz_no", SourceOutput("missing")),
+                    InsertColumn.null("remark"),
+                )
+            )

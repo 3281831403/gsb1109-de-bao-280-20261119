@@ -49,6 +49,18 @@ class FunctionException(Exception):
     pass
 
 
+class InsertSelectException(QueryException):
+    """Base exception for declarative INSERT ... SELECT column mappings."""
+
+
+class AmbiguousSourceOutput(InsertSelectException):
+    """Raised when a source output name matches more than one SELECT output."""
+
+
+class MissingRequiredColumn(InsertSelectException):
+    """Raised when a required target column is not part of the mapping."""
+
+
 _Self = TypeVar("_Self")
 P = ParamSpec("P")
 R = TypeVar("R")

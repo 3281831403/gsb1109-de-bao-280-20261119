@@ -1077,6 +1077,71 @@ The syntax for joining tables is the same as when selecting data
    SELECT "orders"."id","customers"."fname","customers"."lname" FROM "customers"
    JOIN "orders" ON "orders"."customer_id"="customers"."id"
 
+Mapping targets to source outputs
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+When the source query exposes several outputs with the same name, position based
+``columns`` are ambiguous. Declare the target-to-output contract explicitly with
+``insert_select_mapping``. Each target column maps to one source output; target
+columns which are omitted are left out of the ``INSERT`` column list so that the
+database default applies.
+
+.. code-block:: python
+
+    from pypika import InsertColumn, Query, SourceOutput
+
+    # Both branches expose two outputs named "id": the receipt number and the
+    # file line number. The "batch" output is named like the target's generated
+    # ingestion batch, but it is not mapped, so the database default applies.
+    source = (
+        Query.from_(file_a).select(file_a.id, file_a.id_line.as_('id'), file_a.batch)
+        .union_all(Query.from_(file_b).select(file_b.id, file_b.id_line.as_('id'), file_b.batch))
+    )
+
+    q = (
+        Query.into(receipts)
+        .from_(source)
+        .insert_select_mapping(
+            InsertColumn('biz_no', SourceOutput('id', occurrence=0)),
+            InsertColumn.null('remark'),
+        )
+    )
+
+.. code-block:: sql
+
+   INSERT INTO "receipts" ("biz_no","remark")
+   SELECT "sq0"."id",null FROM (
+     SELECT "id" "id","id_line" "id_1","batch" "batch" FROM "file_a"
+     UNION ALL SELECT "id" "id","id_line" "id_1","batch" "batch" FROM "file_b"
+   ) AS "sq0"
+
+``SourceOutput`` selects an output by name, by name and occurrence, or by
+zero-based position:
+
+* ``SourceOutput('id', occurrence=0)`` and ``occurrence=1`` select the first and
+  second outputs named ``id``. An ambiguous name without an ``occurrence`` raises
+  ``AmbiguousSourceOutput`` naming both source positions.
+* ``SourceOutput(position=2)`` selects the output at position 2. After the
+  projection is reordered, use the new position to keep selecting the same
+  physical output. Use ``occurrence`` when the name is the contract.
+
+By default the mapping is validated against the projection the source actually
+exposes. For a plain ``UNION`` this is the left-hand branch's projection, so a
+name only present in the right-hand branch is not a valid top-level output.
+Target columns can be declared required, in which case a missing mapping raises
+``MissingRequiredColumn`` when the query is rendered, before anything is written:
+
+.. code-block:: python
+
+    Query.into(receipts).from_(source).insert_select_mapping(
+        InsertColumn('biz_no', SourceOutput('id', occurrence=0)),
+        required=['biz_no', 'remark'],
+    )
+
+The existing positional ``columns(...).select(...)`` form is unchanged. When the
+source is a query which is not the ``from_`` clause, pass it as ``source=`` to
+``insert_select_mapping``.
+
 Updating Data
 ^^^^^^^^^^^^^^
 PyPika allows update queries to be constructed with or without where clauses.
