@@ -7,6 +7,7 @@ import logging
 
 from . import csdl as edm
 from . import core as odata
+from . import leafmerge
 from .. import iso8601 as iso
 from ..py2 import (
     dict_items,
@@ -48,6 +49,8 @@ class InMemoryEntityStore(object):
         # :py:class:`InMemoryAssociation` index instances *to* this
         # entity set
         self._deleting = set()
+        #: the controller managing leaf level merge receipts
+        self.leaf_controller = leafmerge.LeafMergeController()
         if entity_set is not None:
             self.bind_to_entity_set(entity_set)
 
@@ -189,10 +192,39 @@ class InMemoryEntityStore(object):
                         value[i] = v.value
                 i = i + 1
             self.data[key] = tuple(value)
+            if not getattr(self, '_leaf_persist', False):
+                # any entity level update (full replacement or classic merge)
+                # invalidates all outstanding leaf receipts
+                current = self.read_entity(key)
+                self.leaf_controller.note_full_update(current)
 
     def update_entity_stream(self, key, stream, sinfo):
         with self.container.lock:
             self.streams[key] = (stream, sinfo)
+
+    def update_leaves(self, entity, top_level):
+        """Persists only the given top-level properties of *entity*.
+
+        Used by leaf level merge; the entity is fully populated but only the
+        properties that were changed are written back."""
+        entity.selected = set(top_level)
+        self._leaf_persist = True
+        try:
+            with self.container.lock:
+                self.update_entity(entity, merge=True)
+        finally:
+            self._leaf_persist = False
+            entity.selected = None
+
+    def leaf_receipt(self, entity):
+        """Returns a leaf receipt for a fully populated *entity*."""
+        with self.container.lock:
+            return self.leaf_controller.receipt_for(entity)
+
+    def leaf_merge(self, key, receipt, changes):
+        """Delegates a leaf level merge to the controller."""
+        provider = _MemLeafProvider(self, key)
+        return self.leaf_controller.merge(provider, key, receipt, changes)
 
     def get_tuple_from_complex(self, complex_value):
         value = []
@@ -255,6 +287,7 @@ class InMemoryEntityStore(object):
             del self.data[key]
             if key in self.streams:
                 del self.streams[key]
+            self.leaf_controller.on_delete(self.entity_set.name, key)
 
     def test_key(self, key):
         """Return True if *key* is in the container.
@@ -400,6 +433,25 @@ class Entity(odata.Entity):
         self.entity_store = entity_store  # : points to the entity storage
 
 
+class _MemLeafProvider(object):
+
+    """Adapts an :class:`InMemoryEntityStore` to the leaf merge protocol."""
+
+    def __init__(self, entity_store, key):
+        self.entity_store = entity_store
+        self.entity_set = entity_store.entity_set
+        self.key = key
+
+    def leaf_lock(self):
+        return self.entity_store.container.lock
+
+    def load_full_entity(self, key):
+        return self.entity_store.read_entity(key)
+
+    def persist_leaves(self, entity, top_level):
+        self.entity_store.update_leaves(entity, top_level)
+
+
 class EntityCollection(odata.EntityCollection):
 
     """An entity collection that provides access to entities stored in
@@ -479,6 +531,19 @@ class EntityCollection(odata.EntityCollection):
             self.entity_store.update_entity(entity, merge)
             # now process any bindings
             self.update_bindings(entity)
+
+    def load_full_entity(self, key):
+        """Reads a fully populated entity ignoring any selection rules."""
+        return self.entity_store.read_entity(key)
+
+    def leaf_receipt(self, entity):
+        """Returns a leaf receipt for a fully populated *entity*."""
+        return self.entity_store.leaf_receipt(entity)
+
+    def leaf_merge(self, key, receipt, changes):
+        """Performs a leaf level merge, see
+        :class:`~pyslet.odata2.leafmerge.LeafMergeController`."""
+        return self.entity_store.leaf_merge(key, receipt, changes)
 
     def __delitem__(self, key):
         """We do a cascade delete of everything that *must* be linked to

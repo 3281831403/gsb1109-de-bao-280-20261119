@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes" ?>
+<edmx:Edmx Version="1.0" xmlns:edmx="http://schemas.microsoft.com/ado/2007/06/edmx"
+    xmlns:m="http://schemas.microsoft.com/ado/2007/08/dataservices/metadata">
+    <edmx:DataServices m:DataServiceVersion="2.0">
+        <Schema Namespace="LeafModel" xmlns="http://schemas.microsoft.com/ado/2006/04/edm">
+            <EntityContainer Name="LeafEntities" m:IsDefaultEntityContainer="true">
+                <EntitySet Name="Products" EntityType="LeafModel.Product"/>
+            </EntityContainer>
+            <EntityType Name="Product">
+                <Key>
+                    <PropertyRef Name="ProductID"/>
+                </Key>
+                <Property Name="ProductID" Type="Edm.Int32" Nullable="false"/>
+                <Property Name="Name" Type="Edm.String" Nullable="false"/>
+                <Property Name="Address" Type="LeafModel.Address" Nullable="false"/>
+            </EntityType>
+            <ComplexType Name="Address">
+                <Property Name="City" Type="Edm.String" Nullable="false"/>
+                <Property Name="Province" Type="Edm.String" Nullable="true"/>
+                <Property Name="PostalCode" Type="Edm.String" Nullable="true"/>
+                <Property Name="Latitude" Type="Edm.Double" Nullable="true"/>
+                <Property Name="Longitude" Type="Edm.Double" Nullable="true"/>
+            </ComplexType>
+        </Schema>
+    </edmx:DataServices>
+</edmx:Edmx>

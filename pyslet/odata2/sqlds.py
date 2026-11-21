@@ -7,6 +7,7 @@ import decimal
 import hashlib
 import io
 import itertools
+import json
 import logging
 import math
 import os.path
@@ -32,6 +33,7 @@ from ..vfs import OSFilePath
 
 from . import core
 from . import csdl as edm
+from . import leafmerge
 from . import metadata as edmx
 
 
@@ -2631,6 +2633,10 @@ class SQLEntityCollection(SQLCollectionBase):
                                             binding, transaction)
                             dv.bindings = dv.bindings[1:]
             transaction.commit()
+            # entity-level (non leaf) updates supersede any outstanding leaf
+            # receipts, so invalidate them all
+            if not getattr(self, '_leaf_persist', False):
+                self.note_leaf_full_update(entity)
         except (self.container.dbapi.IntegrityError,
                 self.container.dbapi.InternalError) as e:
             # we might need to distinguish between a failure due to
@@ -2643,6 +2649,42 @@ class SQLEntityCollection(SQLCollectionBase):
             transaction.rollback(e)
         finally:
             transaction.close()
+
+    def note_leaf_full_update(self, entity):
+        """Invalidates leaf receipts following an entity level update."""
+        getter = getattr(self.container, 'leaf_controller', None)
+        if getter is None:
+            return
+        getter(self.entity_set.name).note_full_update(entity)
+
+    def load_full_entity(self, key):
+        """Reads a fully populated entity ignoring any selection rules."""
+        try:
+            return self[key]
+        except KeyError:
+            return None
+
+    def leaf_receipt(self, entity):
+        """Returns a leaf receipt for a fully populated *entity*."""
+        return self.container.leaf_controller(
+            self.entity_set.name).receipt_for(entity)
+
+    def leaf_merge(self, key, receipt, changes):
+        """Performs a leaf level merge through the shared controller."""
+        provider = _SQLLeafProvider(self, key)
+        return self.container.leaf_controller(
+            self.entity_set.name).merge(provider, key, receipt, changes)
+
+    def persist_leaves(self, entity, top_level):
+        """Writes back only the changed top-level properties of *entity*."""
+        saved_selected = entity.selected
+        entity.selected = set(top_level)
+        self._leaf_persist = True
+        try:
+            self.update_entity(entity, merge=True)
+        finally:
+            self._leaf_persist = False
+            entity.selected = saved_selected
 
     def update_link(
             self,
@@ -2843,6 +2885,12 @@ class SQLEntityCollection(SQLCollectionBase):
                     "Integrity check failure, non-unique key: %s" %
                     repr(entity.key()))
             transaction.commit()
+            # record the deletion so receipts from this instance can never
+            # be reused against a recreated entity with the same key
+            getter = getattr(self.container, 'leaf_controller', None)
+            if getter is not None:
+                getter(self.entity_set.name).on_delete(
+                    self.entity_set.name, entity.key())
         except Exception as e:
             transaction.rollback(e)
         finally:
@@ -5329,6 +5377,111 @@ class SQLEntityContainer(object):
         return (skip, '')
 
 
+class SQLiteLeafBackend(object):
+
+    """A durable :class:`leafmerge` backend backed by a SQLite table.
+
+    The table is created lazily inside the same database that holds the
+    entity container so leaf receipts survive a new process or a fresh
+    connection to the database file."""
+
+    TABLE_NAME = '"_pyslet_leaf_state"'
+
+    def __init__(self, container):
+        self.container = container
+
+    def _connection(self):
+        connection = self.container.acquire_connection(SQL_TIMEOUT)
+        if connection is None:
+            raise DatabaseBusy(
+                "Failed to acquire connection after %is" % SQL_TIMEOUT)
+        return connection
+
+    def _ensure_table(self, cursor):
+        cursor.execute(
+            "CREATE TABLE IF NOT EXISTS %s ("
+            "entity_set TEXT NOT NULL, "
+            "entity_key TEXT NOT NULL, "
+            "state TEXT NOT NULL, "
+            "PRIMARY KEY (entity_set, entity_key))" % self.TABLE_NAME)
+
+    def load(self, entity_set_name, key):
+        encoded_key = leafmerge._key_to_str(key)
+        connection = self._connection()
+        try:
+            cursor = connection.dbc.cursor()
+            try:
+                self._ensure_table(cursor)
+                cursor.execute(
+                    "SELECT state FROM %s WHERE entity_set=? AND entity_key=?"
+                    % self.TABLE_NAME, (entity_set_name, encoded_key))
+                row = cursor.fetchone()
+            finally:
+                cursor.close()
+            if row is None:
+                return None
+            return leafmerge.deserialize_state(json.loads(row[0]))
+        finally:
+            self.container.release_connection(connection)
+
+    def save(self, entity_set_name, key, state):
+        encoded_key = leafmerge._key_to_str(key)
+        payload = json.dumps(
+            leafmerge.serialize_state(state), sort_keys=True)
+        connection = self._connection()
+        try:
+            cursor = connection.dbc.cursor()
+            try:
+                self._ensure_table(cursor)
+                cursor.execute(
+                    "INSERT OR REPLACE INTO %s (entity_set, entity_key, "
+                    "state) VALUES (?, ?, ?)" % self.TABLE_NAME,
+                    (entity_set_name, encoded_key, payload))
+                connection.dbc.commit()
+            finally:
+                cursor.close()
+        finally:
+            self.container.release_connection(connection)
+
+
+class _SQLLockAdapter(object):
+
+    """Adapts the container module lock to a context manager."""
+
+    def __init__(self, container):
+        self.container = container
+
+    def __enter__(self):
+        self.container.module_lock.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.container.module_lock.release()
+        return False
+
+
+class _SQLLeafProvider(object):
+
+    """Adapts a SQL entity collection to the leaf merge protocol."""
+
+    def __init__(self, collection, key):
+        self.collection = collection
+        self.entity_set = collection.entity_set
+        self.key = key
+
+    def leaf_lock(self):
+        return _SQLLockAdapter(self.collection.container)
+
+    def load_full_entity(self, key):
+        try:
+            return self.collection[key]
+        except KeyError:
+            return None
+
+    def persist_leaves(self, entity, top_level):
+        self.collection.persist_leaves(entity, top_level)
+
+
 class SQLiteEntityContainer(SQLEntityContainer):
 
     """Creates a container that represents a SQLite database.
@@ -5373,6 +5526,18 @@ class SQLiteEntityContainer(SQLEntityContainer):
             raise TypeError("SQLiteDB requires an OS file path")
         self.file_path = file_path
         self.sqlite_options = sqlite_options
+        #: leaf merge controllers keyed by entity set name
+        self.leaf_controllers = {}
+        self._leaf_backend = SQLiteLeafBackend(self)
+
+    def leaf_controller(self, entity_set_name):
+        """Returns the (shared) leaf merge controller for an entity set."""
+        controller = self.leaf_controllers.get(entity_set_name)
+        if controller is None:
+            controller = leafmerge.LeafMergeController(
+                leafmerge.LeafVersionStore(self._leaf_backend))
+            self.leaf_controllers[entity_set_name] = controller
+        return controller
 
     def get_collection_class(self):
         """Overridden to return :py:class:`SQLiteEntityCollection`"""

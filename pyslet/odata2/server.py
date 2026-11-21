@@ -11,6 +11,7 @@ import traceback
 from . import metadata as edmx
 from . import core as core
 from . import csdl as edm
+from . import leafmerge
 from .. import html401 as html
 from .. import info
 from .. import rfc2396 as uri
@@ -539,6 +540,59 @@ class Server(app.Server):
             etag = entity.format_etag(etag, entity.etag_is_strong())
             response_headers.append(("ETag", etag))
 
+    def set_leaf_receipt(self, entity, response_headers):
+        """Attaches a leaf level receipt for *entity* to the response.
+
+        Data providers that do not support leaf level merge simply don't
+        expose a ``leaf_receipt`` method, in which case no receipt is
+        returned.  Receipts are only issued for fully populated entities;
+        a partial read (using $select) cannot certify every leaf."""
+        if entity.selected is not None:
+            return
+        with entity.entity_set.open() as collection:
+            leaf_receipt = getattr(collection, 'leaf_receipt', None)
+            if leaf_receipt is None:
+                return
+            receipt = leaf_receipt(entity)
+        response_headers.append(("Leaf-Receipt", receipt.encode()))
+
+    def handle_leaf_merge(self, resource, request, environ,
+                          start_response, response_headers):
+        """Implements leaf level merge using a leaf receipt."""
+        raw_receipt = environ.get("HTTP_IF_MATCH")
+        if not leafmerge.is_receipt(raw_receipt):
+            return self.odata_error(
+                request, environ, start_response, "Bad Request",
+                "Leaf level merge requires a leaf receipt in an "
+                "If-Match header", 400)
+        try:
+            receipt = leafmerge.LeafReceipt.decode(raw_receipt)
+        except ValueError:
+            return self.odata_error(
+                request, environ, start_response, "Bad Request",
+                "The supplied leaf receipt is malformed", 400)
+        input = self.read_xml_or_json(environ)
+        if not isinstance(input, dict):
+            return self.odata_error(
+                request, environ, start_response, "Bad Request",
+                "Leaf level merge requires a JSON object body", 400)
+        with resource.entity_set.open() as collection:
+            if not hasattr(collection, 'leaf_merge'):
+                return self.odata_error(
+                    request, environ, start_response, "Not Implemented",
+                    "This entity set does not support leaf level merge", 501)
+            changes = leafmerge.extract_changes(resource, input)
+            if not changes:
+                return self.odata_error(
+                    request, environ, start_response, "Bad Request",
+                    "No leaves were supplied in the merge request", 400)
+            result, entity = collection.leaf_merge(
+                resource.key(), receipt, changes)
+            response_headers.append(
+                ("Leaf-Merge-Result", result))
+            self.set_leaf_receipt(entity, response_headers)
+        return self.return_empty(start_response, response_headers)
+
     @old_method('HandleRequest')
     def handle_request(self, request, environ, start_response,
                        response_headers):
@@ -670,6 +724,7 @@ class Server(app.Server):
                     else:
                         self.expand_resource(resource,
                                              request.sys_query_options)
+                        self.set_leaf_receipt(resource, response_headers)
                         return self.return_entity(
                             resource, request, environ, start_response,
                             response_headers)
@@ -718,6 +773,13 @@ class Server(app.Server):
                         self.set_etag(resource, response_headers)
                         return self.return_empty(
                             start_response, response_headers)
+                elif method == "PATCH":
+                    if request.path_option == core.PathOption.value:
+                        raise core.BadURISegment(
+                            "$value cannot be used with PATCH")
+                    return self.handle_leaf_merge(
+                        resource, request, environ, start_response,
+                        response_headers)
                 elif method == "DELETE":
                     if request.path_option == core.PathOption.value:
                         raise core.BadURISegment(
@@ -880,6 +942,14 @@ class Server(app.Server):
             return self.odata_error(
                 request, environ, start_response, "Bad Request",
                 "Resource not found for segment %s" % str(e), 400)
+        except leafmerge.LeafMergeError as e:
+            detail = str(e)
+            leaf = getattr(e, 'leaf', None)
+            if leaf:
+                detail = "%s: %s" % ("/".join(leaf), detail)
+            return self.odata_error(
+                request, environ, start_response,
+                e.__class__.__name__, detail, e.status_code)
         except edm.NavigationError as e:
             return self.odata_error(
                 request, environ, start_response, "NavigationError", str(e),
