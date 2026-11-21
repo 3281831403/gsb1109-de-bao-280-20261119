@@ -462,6 +462,138 @@ def test__templater_custom_regex():
     assert str(outstr) == "SELECT bla FROM blob WHERE id = john"
 
 
+# A regex allowing `:` names with dashes, slashes and asterisks in brackets,
+# e.g. `:batch[day--utc]` and `:batch[region/*west]`.
+BRACKET_PARAM_REGEX = r":(?P<param_name>(?:batch|optional)\[[^\]]+\])"
+
+
+@pytest.mark.parametrize(
+    "param_regex,sql,values,expected",
+    [
+        # Only real bindings are substituted: the same spelling inside a line
+        # comment, single quoted string, double quoted identifier and a tagged
+        # dollar quoted string is left byte-for-byte untouched.
+        (
+            BRACKET_PARAM_REGEX,
+            "SELECT :batch[day--utc];\n"
+            "-- :batch[day--utc]\n"
+            ", 'a'' :batch[day--utc]'\n"
+            ', "a :batch[day--utc]"\n'
+            ", $tag$ :batch[day--utc] $tag$\n",
+            {"batch[day--utc]": "day\n, utc"},
+            "SELECT day\n, utc;\n"
+            "-- :batch[day--utc]\n"
+            ", 'a'' :batch[day--utc]'\n"
+            ', "a :batch[day--utc]"\n'
+            ", $tag$ :batch[day--utc] $tag$\n",
+        ),
+        # A nested block comment is skipped in full, and the placeholder names
+        # whose own spelling contains comment markers (`/*` in
+        # `region/*west`) are still bound because their span is opaque.
+        (
+            BRACKET_PARAM_REGEX,
+            "SELECT :batch[region/*west] /* outer /* :batch[day--utc] */ x */;\n",
+            {"batch[day--utc]": "'day'", "batch[region/*west]": "'west'"},
+            "SELECT 'west' /* outer /* :batch[day--utc] */ x */;\n",
+        ),
+        # A custom regex without a `param_name` group is positional. Each match
+        # still binds where it stands, and comment/string content is skipped.
+        (
+            r"\?",
+            "SELECT ?, '?', -- ?\n?;\n",
+            {"1": "'a'", "2": "'b'"},
+            "SELECT 'a', '?', -- ?\n'b';\n",
+        ),
+    ],
+)
+def test__templater_custom_regex_skips_comments_and_strings(
+    param_regex, sql, values, expected
+):
+    """A placeholder-looking token in a comment or string is not a binding."""
+    t = PlaceholderTemplater(override_context=dict(param_regex=param_regex, **values))
+    outstr, violations = t.process(
+        in_str=sql,
+        fname="test",
+        config=FluffConfig(overrides={"dialect": "postgres"}),
+    )
+    assert str(outstr) == expected
+    assert not violations
+
+
+def test__templater_named_style_still_substitutes_in_strings():
+    """Non-colon named styles keep their historical substitute-everywhere behaviour."""
+    t = PlaceholderTemplater(
+        override_context=dict(
+            param_style="dollar_surround", **{"12": "test@example.com"}
+        )
+    )
+    outstr, _ = t.process(
+        in_str="SELECT '$12$'\n",
+        fname="test",
+        config=FluffConfig(overrides={"dialect": "postgres"}),
+    )
+    assert str(outstr) == "SELECT 'test@example.com'\n"
+
+
+def test__templater_custom_regex_preserves_source_slices():
+    """Non-binding placeholder-shaped tokens must not break the source map."""
+    sql = "SELECT :batch[day--utc] -- :batch[day--utc]\n, 'x :batch[day--utc]'\n"
+    t = PlaceholderTemplater(
+        override_context=dict(
+            param_regex=BRACKET_PARAM_REGEX, **{"batch[day--utc]": "d\n, u"}
+        )
+    )
+    templated_file, _ = t.process(
+        in_str=sql,
+        fname="test",
+        config=FluffConfig(overrides={"dialect": "postgres"}),
+    )
+    # The raw slices still partition the source exactly.
+    pos = 0
+    for raw_slice in templated_file.raw_sliced:
+        assert raw_slice.source_idx == pos
+        pos += len(raw_slice.raw)
+    assert pos == len(sql)
+    # Only the first token is templated; the comment and string stay literal.
+    templated = [
+        slc for slc in templated_file.raw_sliced if slc.slice_type == "templated"
+    ]
+    assert [slc.raw for slc in templated] == [":batch[day--utc]"]
+
+
+@pytest.mark.parametrize(
+    "param_style,sql,expected",
+    [
+        # A PostgreSQL `::` cast is not a binding.
+        (
+            "colon",
+            "SELECT joined::date FROM t WHERE id = :id\n",
+            "SELECT joined::date FROM t WHERE id = 42\n",
+        ),
+        # The built-in optional quotation is still honoured.
+        (
+            "colon_optional_quotes",
+            "SELECT :\"custom_column\", :'start_date'\n",
+            "SELECT \"PascalCaseColumn\", '2021-10-01'\n",
+        ),
+    ],
+)
+def test__templater_colon_controls(param_style, sql, expected):
+    """Control cases for colon casts and the built-in quoted parameter style."""
+    values = {
+        "id": "42",
+        "custom_column": "PascalCaseColumn",
+        "start_date": "2021-10-01",
+    }
+    t = PlaceholderTemplater(override_context={**values, "param_style": param_style})
+    outstr, _ = t.process(
+        in_str=sql,
+        fname="test",
+        config=FluffConfig(overrides={"dialect": "postgres"}),
+    )
+    assert str(outstr) == expected
+
+
 @pytest.mark.parametrize(
     "context",
     [

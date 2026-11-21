@@ -20,7 +20,7 @@ from sqlfluff.core.parser.segments import (
 )
 from sqlfluff.core.parser.segments.raw import SourceFix
 from sqlfluff.core.rules import BaseRule, LintResult, RulePack
-from sqlfluff.core.rules.crawlers import RootOnlyCrawler
+from sqlfluff.core.rules.crawlers import RootOnlyCrawler, SegmentSeekerCrawler
 from sqlfluff.core.rules.fix import LintFix
 from sqlfluff.core.templaters import RawFileSlice, TemplatedFile
 from sqlfluff.core.templaters.base import TemplatedFileSlice
@@ -583,3 +583,243 @@ def test__fix__post_phase_skipped_when_main_phase_settles_after_a_fix():
     (_, post_rule), _, fixed_tree, _ = _lint_fix_with_rules(Rule_T903, Rule_T901)
     assert post_rule.evaluations == 2
     assert fixed_tree.raw == "SELECT b FROM b\n"
+
+
+# Rules used to exercise insertions either side of an optional parameter. In
+# the rendered file the two insertions land on the same position: immediately
+# after `1` and immediately before `)`. In the source they are on opposite
+# sides of the optional parameter token, which is why they must not be merged.
+class Rule_TP01(BaseRule):
+    """Insert ` + 10` immediately after the rendered number 1."""
+
+    groups = ("all",)
+    crawl_behaviour = SegmentSeekerCrawler({"numeric_literal"})
+    is_fix_compatible = True
+
+    def _eval(self, context):
+        literal = context.segment
+        if literal.raw != "1":
+            return None
+        parent = context.parent_stack[-1]
+        if any(child.raw == " + 10" for child in parent.segments):
+            return None
+        return LintResult(
+            anchor=literal,
+            fixes=[LintFix.create_after(literal, [RawSegment(" + 10", "expression")])],
+        )
+
+
+class Rule_TP02(BaseRule):
+    """Insert ` + 20` immediately before the rendered right bracket.
+
+    When the optional parameter renders to nothing there is no bracket adjacent
+    to `1`; the placeholder meta is the last thing before the bracket. Anchoring
+    on that meta is the natural way to express "insert before the bracket", and
+    the insertion belongs *after* the parameter token in the source.
+    """
+
+    groups = ("all",)
+    crawl_behaviour = SegmentSeekerCrawler({"bracketed"})
+    is_fix_compatible = True
+
+    def _eval(self, context):
+        bracketed = context.segment
+        if " + 20" in bracketed.raw:
+            return None
+        children = bracketed.segments
+        for idx in range(len(children) - 1, -1, -1):
+            child = children[idx]
+            if not child.is_type("end_bracket"):
+                continue
+            # Look back over indents/dedents for the real content. Placeholders
+            # are themselves meta, so only skip the indent/dedent kinds.
+            previous = idx - 1
+            while previous >= 0 and children[previous].is_type("indent", "dedent"):
+                previous -= 1
+            if previous >= 0 and children[previous].is_type("placeholder"):
+                placeholder = children[previous]
+                return LintResult(
+                    anchor=placeholder,
+                    fixes=[
+                        LintFix.create_after(
+                            placeholder, [RawSegment(" + 20", "expression")]
+                        )
+                    ],
+                )
+            return LintResult(
+                anchor=child,
+                fixes=[
+                    LintFix.create_before(child, [RawSegment(" + 20", "expression")])
+                ],
+            )
+        return None
+
+
+PLACEHOLDER_SQL = (
+    "SELECT :batch[day--utc], (1:optional[gap--utc]), :batch[region/*west]"
+    " -- :batch[day--utc]\n"
+    ", 'a'' :batch[day--utc]' AS q, \"a :batch[day--utc]\" AS i,"
+    " $tag$ :batch[day--utc] $tag$ AS d;\n"
+)
+PARAM_REGEX = r":(?P<param_name>(?:batch|optional)\[[^\]]+\])"
+PLACEHOLDER_TOKEN = ":optional[gap--utc]"
+
+
+def _lint_placeholder_case(sql: str, optional: str, rules: str):
+    """Lint ``sql`` with the test rules and the custom bracket regex."""
+    config = FluffConfig(
+        configs={
+            "core": {
+                "dialect": "postgres",
+                "templater": "placeholder",
+                "rules": rules,
+            },
+            "templater": {
+                "placeholder": {
+                    "param_regex": PARAM_REGEX,
+                    "batch[day--utc]": "day\n, utc",
+                    "batch[region/*west]": "'west'",
+                    "optional[gap--utc]": optional,
+                }
+            },
+        }
+    )
+    linter = Linter(config=config, user_rules=[Rule_TP01, Rule_TP02])
+    return linter.lint_string(sql, fname="test.sql", fix=True)
+
+
+def _placeholder_source_span(linted_file):
+    templated_file = linted_file.templated_file
+    assert templated_file
+    token = next(
+        raw_slice
+        for raw_slice in templated_file.raw_sliced
+        if raw_slice.raw == PLACEHOLDER_TOKEN
+    )
+    return templated_file, token.source_idx, token.end_source_idx()
+
+
+def _insertion_patches(linted_file, placeholder_start, placeholder_stop):
+    patches = linted_file.source_patches or []
+    left = [p for p in patches if p.source_slice.stop <= placeholder_start]
+    right = [p for p in patches if p.source_slice.start >= placeholder_stop]
+    return patches, left, right
+
+
+def _assert_both_sides_kept(linted_file):
+    """Both insertions survive and land on their own side of the token."""
+    _, start, stop = _placeholder_source_span(linted_file)
+    fixed_sql, changed = linted_file.fix_string()
+    assert changed
+    patches, left, right = _insertion_patches(linted_file, start, stop)
+    assert len(left) == 1, patches
+    assert "+ 10" in left[0].fixed_raw
+    assert len(right) == 1, patches
+    assert "+ 20" in right[0].fixed_raw
+
+    # The parameter token itself is intact between the two insertions.
+    assert f" + 10{PLACEHOLDER_TOKEN} + 20" in fixed_sql
+
+    # Comments and quoted strings are byte-for-byte unchanged.
+    assert " -- :batch[day--utc]\n" in fixed_sql
+    assert "'a'' :batch[day--utc]'" in fixed_sql
+    assert '"a :batch[day--utc]"' in fixed_sql
+    assert "$tag$ :batch[day--utc] $tag$" in fixed_sql
+    return fixed_sql
+
+
+EXPECTED_FIXED = (
+    "SELECT :batch[day--utc], (1 + 10:optional[gap--utc] + 20),"
+    " :batch[region/*west] -- :batch[day--utc]\n"
+    ", 'a'' :batch[day--utc]' AS q, \"a :batch[day--utc]\" AS i,"
+    " $tag$ :batch[day--utc] $tag$ AS d;\n"
+)
+
+
+@pytest.mark.parametrize(
+    "rules",
+    ["TP01", "TP02", "TP01,TP02"],
+)
+def test__fix__insertions_around_empty_placeholder(rules):
+    """Each insertion is kept, and together they keep both source sides."""
+    linted_file = _lint_placeholder_case(PLACEHOLDER_SQL, "", rules)
+    assert "(1)" in linted_file.templated_file.templated_str
+
+    if rules == "TP01,TP02":
+        _assert_both_sides_kept(linted_file)
+
+    fixed_sql, changed = linted_file.fix_string()
+    assert changed
+    if rules == "TP01":
+        assert " + 10:optional[gap--utc])" in fixed_sql
+        assert " + 20" not in fixed_sql
+    elif rules == "TP02":
+        assert ":optional[gap--utc] + 20)" in fixed_sql
+        assert " + 10" not in fixed_sql
+    else:
+        assert fixed_sql == EXPECTED_FIXED
+
+
+def test__fix__insertions_share_rendered_position():
+    """Both insertions apply at the same rendered offset but differ in source."""
+    linted_file = _lint_placeholder_case(PLACEHOLDER_SQL, "", "TP01,TP02")
+    _, start, stop = _placeholder_source_span(linted_file)
+    patches, left, right = _insertion_patches(linted_file, start, stop)
+    assert len(patches) == 2
+    # The left insert joins the literal token ending at the insertion point;
+    # the right insert is a pure point. Both meet at the same rendered offset.
+    assert left[0].templated_slice.stop == right[0].templated_slice.start
+    assert left[0].source_slice.stop <= start < stop <= right[0].source_slice.start
+
+
+@pytest.mark.parametrize(
+    "sql,optional",
+    [
+        # The batch parameters swapped: the left-hand one now renders with no
+        # newline, but the insertion sides are unchanged.
+        (
+            PLACEHOLDER_SQL.replace(
+                "SELECT :batch[day--utc], (1:optional[gap--utc]), :batch[region/*west]",
+                "SELECT :batch[region/*west], (1:optional[gap--utc]), :batch[day--utc]",
+            ),
+            "",
+        ),
+        # A leading newline moved from the day value to the front of the
+        # statement.
+        ("\n" + PLACEHOLDER_SQL, ""),
+        # Non-empty value: re-render and check both inserts are still present on
+        # their original source sides.
+        (PLACEHOLDER_SQL, " + gap"),
+    ],
+)
+def test__fix__insertions_survive_reordered_parameters(sql, optional):
+    """Swapping parameters, moving a newline or re-rendering keeps both sides."""
+    linted_file = _lint_placeholder_case(sql, optional, "TP01,TP02")
+    fixed_sql, changed = linted_file.fix_string()
+    assert changed
+
+    _, start, stop = _placeholder_source_span(linted_file)
+    _, left, right = _insertion_patches(linted_file, start, stop)
+    assert len(left) == 1
+    assert "+ 10" in left[0].fixed_raw
+    assert len(right) == 1
+    assert "+ 20" in right[0].fixed_raw
+    assert f" + 10{PLACEHOLDER_TOKEN} + 20" in fixed_sql
+
+    # The fixed rendering has both inserts applied and the value (if any) still
+    # renders between them.
+    fixed_render = linted_file.tree.raw
+    if optional:
+        assert "(1 + 10 + gap + 20)" in fixed_render
+    else:
+        assert "(1 + 10 + 20)" in fixed_render
+
+
+def test__fix__insertion_after_empty_placeholder_is_kept():
+    """A `create_after` anchored on an empty placeholder is not discarded."""
+    sql = "SELECT (1:optional[gap--utc]);\n"
+    linted_file = _lint_placeholder_case(sql, "", "TP02")
+    fixed_sql, changed = linted_file.fix_string()
+
+    assert changed
+    assert fixed_sql == "SELECT (1:optional[gap--utc] + 20);\n"

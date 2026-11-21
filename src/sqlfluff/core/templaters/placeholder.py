@@ -1,6 +1,7 @@
 """Defines the placeholder template."""
 
 import logging
+from collections.abc import Iterator
 from typing import Any, Optional
 
 import regex
@@ -69,6 +70,115 @@ KNOWN_STYLES = {
     "ampersand": regex.compile(r"(?<!&)&{?(?P<param_name>[\w]+)}?", regex.UNICODE),
 }
 
+# A dollar-quote tag as used by PostgreSQL, e.g. `$$`, `$body$`. PostgreSQL
+# requires the tag to be empty or to start with a letter or underscore, so `$1`
+# (a positional parameter) is not a dollar quote.
+_DOLLAR_QUOTE_TAG_REGEX = regex.compile(r"\$(?:[A-Za-z_]\w*)?\$")
+
+
+def _iter_protected_spans(
+    in_str: str,
+    placeholder_spans: list[tuple[int, int]],
+) -> Iterator[tuple[int, int]]:
+    """Yield spans of the source which cannot contain a bound placeholder.
+
+    Placeholders which appear inside SQL comments or string literals are not
+    binding, so they must not be substituted. This scans the source with the
+    same lexical rules PostgreSQL uses for the relevant constructs:
+
+    * ``--`` inline comments, running to the end of the line.
+    * ``/* ... */`` block comments, including nested blocks.
+    * Single quoted strings, with ``''`` as an escaped quote.
+    * Double quoted identifiers, with ``""`` as an escaped quote.
+    * Dollar quoted strings, e.g. ``$tag$ ... $tag$``.
+
+    ``placeholder_spans`` are the source spans of any placeholder candidates.
+    They are treated as opaque while scanning so that punctuation inside a
+    placeholder name (e.g. the ``/*`` in ``:batch[region/*west]``, or a quote in
+    ``:p[a'b]``) is not mistaken for SQL syntax.
+    """
+    ordered_spans = sorted(placeholder_spans)
+    span_idx = 0
+    i = 0
+    str_len = len(in_str)
+
+    def skip_placeholder(pos: int) -> Optional[int]:
+        """Return the end of a placeholder at ``pos``, if there is one."""
+        nonlocal span_idx
+        while span_idx < len(ordered_spans) and ordered_spans[span_idx][1] <= pos:
+            span_idx += 1
+        if span_idx < len(ordered_spans):
+            span_start, span_stop = ordered_spans[span_idx]
+            if span_start <= pos < span_stop:
+                return span_stop
+        return None
+
+    while i < str_len:
+        placeholder_end = skip_placeholder(i)
+        if placeholder_end is not None:
+            i = placeholder_end
+            continue
+
+        if in_str.startswith("--", i):
+            end = in_str.find("\n", i)
+            end = str_len if end < 0 else end
+            yield (i, end)
+            i = end
+            continue
+
+        if in_str.startswith("/*", i):
+            start = i
+            depth = 0
+            while i < str_len:
+                placeholder_end = skip_placeholder(i)
+                if placeholder_end is not None:
+                    i = placeholder_end
+                elif in_str.startswith("/*", i):
+                    depth += 1
+                    i += 2
+                elif in_str.startswith("*/", i):
+                    depth -= 1
+                    i += 2
+                    if depth == 0:
+                        break
+                else:
+                    i += 1
+            yield (start, i)
+            continue
+
+        char = in_str[i]
+        if char in ("'", '"'):
+            start = i
+            i += 1
+            while i < str_len:
+                placeholder_end = skip_placeholder(i)
+                if placeholder_end is not None:
+                    i = placeholder_end
+                elif in_str[i] == char:
+                    if i + 1 < str_len and in_str[i + 1] == char:
+                        # A doubled quote is an escaped quote.
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                else:
+                    i += 1
+            yield (start, i)
+            continue
+
+        if char == "$":
+            match = _DOLLAR_QUOTE_TAG_REGEX.match(in_str, i)
+            if match:
+                tag = match.group(0)
+                closing = in_str.find(tag, match.end())
+                if closing >= 0:
+                    start = i
+                    i = closing + len(tag)
+                    yield (start, i)
+                    continue
+
+        i += 1
+
 
 class PlaceholderTemplater(RawTemplater):
     """A templater for generic placeholders.
@@ -109,6 +219,7 @@ class PlaceholderTemplater(RawTemplater):
             )
         if param_regex is not None:
             live_context["__bind_param_regex"] = regex.compile(param_regex)
+            live_context["__respect_sql_context"] = True
         elif param_style is not None:
             if param_style not in KNOWN_STYLES:
                 raise ValueError(
@@ -117,6 +228,17 @@ class PlaceholderTemplater(RawTemplater):
                     )
                 )
             live_context["__bind_param_regex"] = KNOWN_STYLES[param_style]
+            # Colon parameters are SQL-level bind placeholders, so a matching
+            # token inside a comment or a quoted string is not a binding. Other
+            # styles (e.g. dollar or pcformat) are often expanded as plain text
+            # by external tools which do not treat SQL strings specially, so
+            # keep their historical behaviour of substituting everywhere.
+            live_context["__respect_sql_context"] = param_style in (
+                "colon",
+                "colon_optional_quotes",
+                "colon_nospaces",
+                "numeric_colon",
+            )
         else:
             raise ValueError(
                 "No param_regex nor param_style was provided to the placeholder "
@@ -160,9 +282,43 @@ class PlaceholderTemplater(RawTemplater):
         out_str = ""
 
         regex = context["__bind_param_regex"]
+        # Only candidates in actual SQL code are binding. A placeholder-shaped
+        # token inside a comment or a quoted string is plain source text and
+        # must be left untouched. Work out which source spans are off limits
+        # before doing any substitution, so that the source slices stay a
+        # contiguous partition of the original file.
+        all_matches = list(regex.finditer(in_str))
+        protected_spans = (
+            list(
+                _iter_protected_spans(
+                    in_str, [found_param.span() for found_param in all_matches]
+                )
+            )
+            if context.get("__respect_sql_context")
+            else []
+        )
+        protected_idx = 0
+        bound_params = []
+        for found_param in all_matches:
+            offset = found_param.start()
+            while (
+                protected_idx < len(protected_spans)
+                and protected_spans[protected_idx][1] <= offset
+            ):
+                protected_idx += 1
+            if (
+                protected_idx < len(protected_spans)
+                and protected_spans[protected_idx][0]
+                <= offset
+                < protected_spans[protected_idx][1]
+            ):
+                # Inside a comment or quoted literal: not a binding.
+                continue
+            bound_params.append(found_param)
+
         # when the param has no name, use a 1-based index
         param_counter = 1
-        for found_param in regex.finditer(in_str):
+        for found_param in bound_params:
             span = found_param.span()
             # A style may have no named group at all (e.g. `question_mark`),
             # or match one without a name (e.g. an empty Databricks widget

@@ -5,7 +5,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Optional
 
-from sqlfluff.core.helpers.slice import is_zero_slice
+from sqlfluff.core.helpers.slice import is_zero_slice, zero_slice
 from sqlfluff.core.parser import BaseSegment
 from sqlfluff.core.parser.helpers import inside_next_segment_flags
 from sqlfluff.core.parser.markers import PositionMarker
@@ -156,13 +156,36 @@ def _iter_templated_patches(
             # The same applies to any zero-length segment (e.g. an `{% if %}`
             # placeholder or its indent) positioned inside a later sibling.
             # See: https://github.com/sqlfluff/sqlfluff/issues/8611
-            if (
+            is_empty_templated_placeholder = (
                 seg.is_type("placeholder")
                 and seg.raw == ""
                 and is_zero_slice(seg.pos_marker.templated_slice)
                 and not is_zero_slice(seg.pos_marker.source_slice)
                 and getattr(seg, "block_type", "") == "templated"
-            ) or inside_next[idx]:
+            )
+            if is_empty_templated_placeholder or inside_next[idx]:
+                # An insertion buffered before the placeholder must be emitted
+                # on its own side of it. Otherwise a later insertion (on the
+                # other side) would be merged into the same buffer and both
+                # would be written to the first insertion's source position,
+                # dropping one of them.
+                if is_empty_templated_placeholder and insert_buff:
+                    source_point = max(
+                        first_segment_pos.source_slice.start
+                        if first_segment_pos
+                        else source_idx,
+                        source_idx,
+                    )
+                    yield FixPatch(
+                        source_slice=zero_slice(source_point),
+                        templated_slice=zero_slice(templated_idx),
+                        patch_category="mid_point",
+                        fixed_raw=insert_buff,
+                        templated_str="",
+                        source_str="",
+                    )
+                    insert_buff = ""
+                    first_segment_pos = None
                 # Yield any embedded source fixes (rare, but possible).
                 yield from _iter_source_fix_patches(seg, templated_file=templated_file)
                 # Do NOT update templated_idx here.  The placeholder occupies no
@@ -201,19 +224,23 @@ def _iter_templated_patches(
                     ),
                 )
                 yield FixPatch(
-                    # Whether the source slice is zero depends on the start_diff.
                     # A non-zero start diff implies a deletion, or more likely
                     # a consumed element of the source. We can use the tracking
                     # markers from the last segment to recreate where this element
                     # should be inserted in both source and template.
+                    # For a pure insertion (no consumed source), the patch is a
+                    # point at the insertion site. Spanning back to `source_idx`
+                    # would cover any zero-length template element immediately
+                    # before the insertion (e.g. an empty placeholder), which
+                    # makes the patch look like it edits templated source and
+                    # get discarded.
                     # The slices must never go backwards so the end of the slice must
                     # be greater than or equal to the start.
                     source_slice=(
                         templated_file.templated_slice_to_source_slice(templated_slice)
                         if start_diff > 0
-                        else slice(
-                            source_idx,
-                            max(first_segment_pos.source_slice.start, source_idx),
+                        else zero_slice(
+                            max(first_segment_pos.source_slice.start, source_idx)
                         )
                     ),
                     templated_slice=templated_slice,

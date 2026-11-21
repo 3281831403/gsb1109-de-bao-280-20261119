@@ -287,6 +287,26 @@ class LintFix:
         anchor_slice = self.anchor.pos_marker.templated_slice
         templated_slices = [anchor_slice]
 
+        # A "create_*" fix next to a templated section only inserts text at the
+        # boundary; it never rewrites the templated bytes. Probing one character
+        # into the templated slice would report the placeholder itself as being
+        # touched and the fix would be discarded. Instead probe the *source*
+        # neighbour on the side of the insertion. If that neighbour is itself
+        # templated, the fix remains (correctly) unsafe.
+        if (
+            self.edit_type in ("create_before", "create_after")
+            and not self.anchor.pos_marker.is_literal()
+        ):
+            source_slice = self.anchor.pos_marker.source_slice
+            if self.edit_type == "create_before":
+                probe = slice(source_slice.start - 1, source_slice.start)
+            else:
+                probe = slice(source_slice.stop, source_slice.stop + 1)
+            # At a file boundary, fall back to the normal path. If it maps to a
+            # templated slice it will be discarded as usual.
+            if probe.start >= 0 and probe.stop <= len(templated_file.source_str):
+                return set(templated_file.raw_slices_spanning_source_slice(probe))
+
         # If "within_only" is set for a "create_*" fix, the slice should only
         # include the area of code "within" the area of insertion, not the other
         # side.

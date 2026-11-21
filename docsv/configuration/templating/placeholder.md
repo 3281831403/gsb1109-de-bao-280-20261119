@@ -111,6 +111,38 @@ Also consider making a pull request to the project to have your style added,
 it may be useful to other people and simplify your configuration.
 :::
 
+### What counts as a binding
+
+For the `colon` styles and for any custom `param_regex`, a match is only
+substituted when it appears in SQL code. A token with the same spelling inside
+a SQL comment or string literal is left exactly as written. The templater
+recognises:
+
+* `--` line comments (to the end of the line),
+* `/* ... */` block comments (including nested blocks),
+* single quoted strings (with `''` as an escaped quote),
+* double quoted identifiers (with `""` as an escaped quote), and
+* tagged dollar quoted strings such as `$tag$ ... $tag$`.
+
+This matters for names which themselves contain SQL comment or quote
+characters. For example, with this custom regex:
+
+```ini
+[sqlfluff:templater:placeholder]
+param_regex = :(?P<param_name>(?:batch|optional)\[[^\]]+\])
+batch[day--utc] = day
+    , utc
+batch[region/*west] = 'west'
+```
+
+the token `:batch[region/*west]` is still bound (its `/*` is part of the
+parameter name), while `-- :batch[day--utc]` in a trailing comment and
+`'a :batch[day--utc]'` in a string are not.
+
+Other styles (for example `dollar`, `pyformat` and the positional styles) keep
+substituting wherever they match, because tools which use those styles often
+expand them as plain text without treating SQL strings specially.
+
 ## Overriding an inherited matcher
 
 Set an inherited `param_style` or `param_regex` to `None` in a nested
