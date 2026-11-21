@@ -712,3 +712,40 @@ def test__api__parse_exceptions():
     # Templater success but parsing fail
     with pytest.raises(APIParsingError):
         sqlfluff.parse("THIS IS NOT SQL")
+
+
+def test__api__audit_source_coverage():
+    """The audit API returns its own report and leaves lint results alone."""
+    from sqlfluff.core.rules import BaseRule
+    from sqlfluff.core.rules.crawlers import SegmentSeekerCrawler
+
+    class Rule_T801(BaseRule):
+        """A silent field-level rule for auditing."""
+
+        groups = ("all",)
+        name = "test.audit_field"
+        crawl_behaviour = SegmentSeekerCrawler({"select_clause_element"})
+        is_fix_compatible = False
+
+        def _eval(self, context):
+            return None
+
+    sql = "SELECT {{ col }} AS x FROM t"
+    before = sqlfluff.lint(sql, rules=["T801"], dialect="ansi")
+    report = sqlfluff.audit(
+        sql,
+        {"only": {"col": "channel_col"}},
+        dialect="ansi",
+        rules=["T801"],
+        user_rules=[Rule_T801],
+    )
+    after = sqlfluff.lint(sql, rules=["T801"], dialect="ansi")
+
+    assert before == after
+    assert report["empty_groups"] == []
+    fields = report["fields"]
+    assert len(fields) == 1
+    assert fields[0]["source"] == "{{ col }}"
+    assert fields[0]["status"] == "covered"
+    assert fields[0]["checked_by"] == ["T801"]
+    assert fields[0]["groups"] == ["only"]

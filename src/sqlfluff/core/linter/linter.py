@@ -5,7 +5,7 @@ import logging
 import os
 import time
 from collections.abc import Iterator, Sequence
-from typing import TYPE_CHECKING, Optional, Union, cast
+from typing import TYPE_CHECKING, Any, Mapping, Optional, Union, cast
 
 import regex
 from tqdm import tqdm
@@ -42,11 +42,13 @@ from sqlfluff.core.linter.patch import generate_source_patches, merge_source_pat
 from sqlfluff.core.parser import Lexer, Parser
 from sqlfluff.core.parser.segments.base import BaseSegment, SourceFix
 from sqlfluff.core.rules import BaseRule, RulePack, get_ruleset
+from sqlfluff.core.rules.base import RuleEvaluationObserver
 from sqlfluff.core.rules.fix import LintFix
 from sqlfluff.core.rules.noqa import IgnoreMask
 
 if TYPE_CHECKING:  # pragma: no cover
     from sqlfluff.core.dialects import Dialect
+    from sqlfluff.core.linter.source_audit import SourceCoverageReport
     from sqlfluff.core.parser.segments.meta import MetaSegment
     from sqlfluff.core.templaters import RawTemplater, TemplatedFile
 
@@ -464,8 +466,22 @@ class Linter:
         fname: Optional[str] = None,
         templated_file: Optional["TemplatedFile"] = None,
         formatter: Optional[FormatterInterface] = None,
+        evaluation_observer: Optional[RuleEvaluationObserver] = None,
     ) -> tuple[BaseSegment, list[SQLBaseError], Optional[IgnoreMask], RuleTimingsType]:
-        """Lint and optionally fix a tree object."""
+        """Lint and optionally fix a tree object.
+
+        Args:
+            tree: The parsed segment tree to lint.
+            config: The config in force for this file.
+            rule_pack: The rules to run.
+            fix: Whether to apply fixes (and run fix loops).
+            fname: A filename used for diagnostics.
+            templated_file: The templated file backing ``tree``.
+            formatter: An optional formatter for progress output.
+            evaluation_observer: An optional callback invoked for every segment
+                which reaches a rule's evaluation. Used by the source-coverage
+                audit; it does not change lint results.
+        """
         # Keep track of the linting errors on the very first linter pass. The
         # list of issues output by "lint" and "fix" only includes issues present
         # in the initial SQL code, EXCLUDING any issues that may be created by
@@ -590,6 +606,7 @@ class Linter:
                         ignore_mask=ignore_mask,
                         fname=fname,
                         config=config,
+                        evaluation_observer=evaluation_observer,
                     )
                     if is_first_linter_pass():
                         initial_linting_errors += linting_errors
@@ -1125,6 +1142,32 @@ class Linter:
             formatter=self.formatter,
             encoding=encoding,
         )
+
+    def audit_source_coverage(
+        self,
+        in_str: str,
+        groups: Union[
+            Mapping[str, Mapping[str, Any]],
+            Sequence[tuple[str, Mapping[str, Any]]],
+        ],
+        fname: str = "<string input>",
+        config: Optional[FluffConfig] = None,
+    ) -> "SourceCoverageReport":
+        """Audit which source fields real input groups actually had checked.
+
+        Args:
+            in_str: The raw Jinja SQL template.
+            groups: Named real input contexts, as a mapping or a sequence of
+                ``(name, context)`` pairs.
+            fname: A filename used for diagnostics.
+            config: An optional config override.
+
+        Returns:
+            A :class:`SourceCoverageReport`, independent of normal lint output.
+        """
+        from sqlfluff.core.linter.source_audit import audit_source_coverage
+
+        return audit_source_coverage(self, in_str, groups, fname=fname, config=config)
 
     def lint_string_wrapped(
         self,

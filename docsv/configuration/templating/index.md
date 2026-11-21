@@ -51,6 +51,7 @@ configuration.
 :::
 
 - [Template Variant Rendering](variants)
+- [Source Coverage Audit](source-audit)
 - [Jinja templater](jinja)
 - [Placeholder templater](placeholder)
 - [Python templater](python)

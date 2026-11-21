@@ -22,7 +22,7 @@ import pathlib
 import re
 import threading
 from collections import defaultdict, namedtuple
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
@@ -147,6 +147,15 @@ class LintResult:
 
 
 EvalResultType = Union[LintResult, list[LintResult], None]
+
+# A rule evaluation is observed as `(code, evaluated segment, result anchors)`.
+# The evaluated segment is the one passed to `_eval` (not the anchor of any
+# `LintResult`); the anchors are those of the results the evaluation produced.
+# The anchors let a caller tell a rule that evaluated a field from one that
+# only evaluated the enclosing SELECT and reported on a field.
+RuleEvaluationObserver = Callable[
+    [str, BaseSegment, tuple[Optional[BaseSegment], ...]], None
+]
 
 
 class RuleMetaclass(type):
@@ -516,6 +525,7 @@ class BaseRule(metaclass=RuleMetaclass):
         ignore_mask: Optional["IgnoreMask"],
         fname: Optional[str],
         config: "FluffConfig",
+        evaluation_observer: Optional[RuleEvaluationObserver] = None,
     ) -> tuple[
         list[SQLLintError],
         tuple[RawSegment, ...],
@@ -523,6 +533,20 @@ class BaseRule(metaclass=RuleMetaclass):
         Optional[dict[str, Any]],
     ]:
         """Run the rule on a given tree.
+
+        Args:
+            tree: The parsed tree to crawl.
+            dialect: The dialect of the SQL being linted.
+            fix: Whether fixes may be produced.
+            templated_file: The templated file backing ``tree``.
+            ignore_mask: Any active ``noqa`` ignore mask.
+            fname: A filename used for diagnostics.
+            config: The config in force for this file.
+            evaluation_observer: An optional callable invoked once for every
+                segment which reaches ``_eval``. It receives the rule code,
+                the segment the rule was evaluated *on*, and the anchors of
+                any results that evaluation produced. This is purely an
+                observation hook; it does not affect the rule's results.
 
         Returns:
             A tuple of (vs, raw_stack, fixes, memory)
@@ -545,8 +569,14 @@ class BaseRule(metaclass=RuleMetaclass):
         # (see _eval_rust) instead of the per-segment Python crawl. The results
         # are post-processed identically to _eval results. Rules without a Rust
         # path — or parses with no arena (Python parser) — fall through to the
-        # Python crawl below.
-        if self._rust_rules_enabled(config) and getattr(tree, "_rs_tree", None):
+        # Python crawl below. When an evaluation observer is supplied we always
+        # use the Python crawl, because the observer reports per-segment
+        # evaluations and the Rust path only returns whole-rule results.
+        if (
+            evaluation_observer is None
+            and self._rust_rules_enabled(config)
+            and getattr(tree, "_rs_tree", None)
+        ):
             try:
                 rust_results = self._eval_rust(root_context)
             except (bdb.BdbQuit, KeyboardInterrupt):  # pragma: no cover
@@ -646,6 +676,16 @@ class BaseRule(metaclass=RuleMetaclass):
 
             new_lerrs: list[SQLLintError] = []
             new_fixes: list[LintFix] = []
+
+            if evaluation_observer is not None:
+                result_anchors: tuple[Optional[BaseSegment], ...]
+                if isinstance(res, LintResult):
+                    result_anchors = (res.anchor,)
+                elif isinstance(res, list):
+                    result_anchors = tuple(r.anchor for r in res)
+                else:  # pragma: no cover - None is handled above
+                    result_anchors = ()
+                evaluation_observer(self.code, context.segment, result_anchors)
 
             if res is None or res == []:
                 # Assume this means no problems (also means no memory)
