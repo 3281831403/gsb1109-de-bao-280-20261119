@@ -66,6 +66,15 @@ your current directory:
 
 ### Release (the next)
 
+Progressive pass reading is available through
+`Reader.iter_passes()` (and `Reader.read_passes()`),
+which delivers each Adam7 scanline as soon as its compressed
+bytes are available.  Each row reports its pass number,
+starting coordinate, horizontal step, pixel count and raw values;
+incomplete rows are never returned, and a truncated download
+raises `png.PassTruncated` with the pass and region that are
+incomplete.  Existing `Reader.read()` behaviour is unchanged.
+
 Development moved to gitlab: https://gitlab.com/drj11/pypng
 
 If you pass an empty file to PyPNG

@@ -18,6 +18,7 @@ import glob
 # https://docs.python.org/3.7/library/io.html
 import io
 import itertools
+import math
 import os
 import sys
 
@@ -520,6 +521,322 @@ class Test(unittest.TestCase):
         """Reading an interlaced PNG yields each row as an array."""
         r = png.Reader(bytes=pngsuite.basi0g08)
         list(r.read()[2])[0].tobytes
+
+    # Progressive, pass-oriented reading.
+
+    PROGRESSIVE_WIDTH = 11
+    PROGRESSIVE_HEIGHT = 13
+
+    def progressive_rows(self, bitdepth=4):
+        """A deterministic image whose dimensions are not multiples of 8."""
+        maxval = 2 ** bitdepth - 1
+        return [[(x * 7 + y * 13) % (maxval + 1)
+                 for x in range(self.PROGRESSIVE_WIDTH)]
+                for y in range(self.PROGRESSIVE_HEIGHT)]
+
+    def progressive_png(self, interlace=True, bitdepth=4):
+        return topngbytes(
+            "progressive.png",
+            self.progressive_rows(bitdepth),
+            x=self.PROGRESSIVE_WIDTH,
+            y=self.PROGRESSIVE_HEIGHT,
+            greyscale=True,
+            bitdepth=bitdepth,
+            interlace=interlace,
+        )
+
+    def progressive_split(self, data, splits):
+        """Rewrite the IDAT chunks of `data` using new split offsets.
+
+        The compressed bytes are unchanged; only the chunk boundaries
+        move.  `splits` are offsets into the concatenated compressed
+        data.
+        """
+        chunks = list(png.Reader(bytes=data).chunks())
+        compressed = b"".join(d for t, d in chunks if t == b"IDAT")
+        pieces = []
+        previous = 0
+        for point in list(splits) + [len(compressed)]:
+            pieces.append(compressed[previous:point])
+            previous = point
+        out = BytesIO()
+        out.write(png.signature)
+        written = False
+        for t, d in chunks:
+            if t == b"IDAT":
+                if not written:
+                    for piece in pieces:
+                        if piece:
+                            png.write_chunk(out, b"IDAT", piece)
+                    written = True
+                continue
+            png.write_chunk(out, t, d)
+        return out.getvalue()
+
+    def progressive_layout(self, bitdepth=4):
+        """The list of pass rows, independent of the reader.
+
+        Each entry is ``(passno, x, y, xstep, count, row_bytes)``.
+        """
+        psize = bitdepth / 8.0
+        layout = []
+        for passno, (xstart, ystart, xstep, ystep) in \
+                enumerate(png.adam7, 1):
+            if xstart >= self.PROGRESSIVE_WIDTH:
+                continue
+            for y in range(ystart, self.PROGRESSIVE_HEIGHT, ystep):
+                count = len(range(xstart, self.PROGRESSIVE_WIDTH, xstep))
+                row_bytes = int(math.ceil(psize * count))
+                layout.append((passno, xstart, y, xstep, count, row_bytes))
+        return layout
+
+    def progressive_prefix(self, compressed, decompressed_length):
+        """Compressed bytes needed to produce `decompressed_length` bytes."""
+        d = zlib.decompressobj()
+        d.decompress(compressed, decompressed_length)
+        return len(compressed) - len(d.unconsumed_tail)
+
+    def test_progressive_passes(self):
+        """Every pass row has coordinates, count and raw values."""
+        rows = self.progressive_rows()
+        data = self.progressive_png()
+        canvas = [[None] * self.PROGRESSIVE_WIDTH
+                  for _ in range(self.PROGRESSIVE_HEIGHT)]
+        seen = []
+        for passrow in png.Reader(bytes=data).iter_passes():
+            values = list(passrow.values)
+            self.assertEqual(passrow.count, len(values))
+            self.assertEqual(
+                passrow.count,
+                len(range(passrow.x, self.PROGRESSIVE_WIDTH,
+                         passrow.xstep)))
+            coords = list(passrow.pixel_coordinates())
+            self.assertEqual(len(coords), passrow.count)
+            self.assertEqual(passrow.planes, 1)
+            pixels = list(passrow.pixels())
+            self.assertEqual(len(pixels), passrow.count)
+            for (x, y), (px, py, value) in zip(coords, pixels):
+                self.assertEqual((px, py), (x, y))
+                self.assertIsNone(canvas[y][x])
+                canvas[y][x] = value[0]
+            seen.append((passrow.passno, passrow.x, passrow.y,
+                         passrow.xstep, passrow.count))
+        self.assertEqual(seen, [e[:5] for e in self.progressive_layout()])
+        self.assertEqual(canvas, rows)
+
+    def test_progressive_no_empty_pass_coordinates(self):
+        """Passes with no pixels are numbered but never represented."""
+        width, height = 5, 3
+        rows = [[x + y for x in range(width)] for y in range(height)]
+        data = topngbytes("small.png", rows, x=width, y=height,
+                          greyscale=True, interlace=True)
+        got = list(png.Reader(bytes=data).iter_passes())
+        # Pass 3 starts at y=4, beyond the image; it must be absent.
+        self.assertEqual({r.passno for r in got}, {1, 2, 4, 5, 6, 7})
+        for r in got:
+            self.assertLess(r.x, width)
+            self.assertLess(r.y, height)
+            self.assertGreater(r.count, 0)
+        self.assertEqual(sum(r.count for r in got), width * height)
+
+    def test_progressive_split_idat(self):
+        """Moving IDAT boundaries does not change pass rows."""
+        data = self.progressive_png()
+        expected = [
+            (r.passno, r.x, r.y, r.xstep, r.count, list(r.values))
+            for r in png.Reader(bytes=data).iter_passes()
+        ]
+        compressed = b"".join(
+            d for t, d in png.Reader(bytes=data).chunks() if t == b"IDAT")
+        layout = self.progressive_layout()
+        # One boundary after all of pass 1 (between passes), and one
+        # inside the first row of pass 3 (after its filter byte).
+        between = self.progressive_prefix(
+            compressed,
+            sum(1 + row_bytes
+                for (passno, _, _, _, _, row_bytes) in layout if passno == 1))
+        before_pass3 = sum(
+            1 + row_bytes
+            for (passno, _, _, _, _, row_bytes) in layout if passno < 3)
+        inside = self.progressive_prefix(compressed, before_pass3 + 2)
+        cases = [
+            [between],
+            [inside],
+            [between, inside],
+            [1],
+            [len(compressed) // 3, 2 * len(compressed) // 3],
+            [2, 5, 11, 17, 29, 43],
+        ]
+        for splits in cases:
+            modified = self.progressive_split(data, splits)
+            got = [
+                (r.passno, r.x, r.y, r.xstep, r.count, list(r.values))
+                for r in png.Reader(bytes=modified).iter_passes()
+            ]
+            self.assertEqual(got, expected)
+
+    def test_progressive_early_stop(self):
+        """A preview can stop without reading later compressed blocks."""
+
+        class CountingInput(io.BytesIO):
+            consumed = 0
+
+            def read(self, n=-1):
+                data = super().read(n)
+                self.consumed += len(data)
+                return data
+
+        data = self.progressive_png()
+        # Split into many small chunks to make the saved reads visible.
+        compressed = b"".join(
+            d for t, d in png.Reader(bytes=data).chunks() if t == b"IDAT")
+        chunks = list(png.Reader(bytes=data).chunks())
+        out = BytesIO()
+        out.write(png.signature)
+        written = False
+        for t, d in chunks:
+            if t == b"IDAT":
+                if not written:
+                    for i in range(0, len(compressed), 8):
+                        png.write_chunk(out, b"IDAT", compressed[i:i + 8])
+                    written = True
+                continue
+            png.write_chunk(out, t, d)
+        many = out.getvalue()
+        stream = CountingInput(many)
+        reader = png.Reader(file=stream)
+        rows = reader.iter_passes()
+        first = [next(rows) for _ in range(3)]
+        self.assertEqual([r.count for r in first],
+                         [2, 2, 1])
+        self.assertLess(stream.consumed, len(many))
+        del rows
+        self.assertLess(stream.consumed, len(many))
+
+    def test_progressive_truncated(self):
+        """Truncation keeps complete rows and names the incomplete row."""
+        data = self.progressive_png()
+        expected = [
+            (r.passno, r.x, r.y, r.xstep, r.count, list(r.values))
+            for r in png.Reader(bytes=data).iter_passes()
+        ]
+        compressed = b"".join(
+            d for t, d in png.Reader(bytes=data).chunks() if t == b"IDAT")
+        layout = self.progressive_layout()
+        # Cut halfway through the third row of the last pass.
+        target_index = [i for i, e in enumerate(layout) if e[0] == 7][2]
+        target = layout[target_index]
+        before = sum(1 + row_bytes
+                     for (_, _, _, _, _, row_bytes) in layout[:target_index])
+        cut_in_row = before + 1 + max(1, target[5] // 2)
+        compressed_cut = self.progressive_prefix(compressed, cut_in_row)
+        header = data.index(b"IDAT") - 4 + 8
+        truncated = data[:header + compressed_cut]
+        got = []
+        with self.assertRaises(png.PassTruncated) as caught:
+            for row in png.Reader(bytes=truncated).iter_passes():
+                got.append((row.passno, row.x, row.y, row.xstep,
+                            row.count, list(row.values)))
+        self.assertEqual(got, expected[:len(got)])
+        self.assertTrue(got)
+        error = caught.exception
+        self.assertEqual(error.passno, 7)
+        self.assertEqual((error.x, error.y), (target[1], target[2]))
+        self.assertEqual(error.count, target[4])
+        self.assertLess(error.received, error.count)
+        # The reported row is the next row of the full image.
+        expected_next = expected[len(got)]
+        self.assertEqual(
+            (error.passno, error.x, error.y, error.xstep, error.count),
+            expected_next[:5])
+        self.assertEqual(
+            error.region,
+            (target[1], target[1] + (target[4] - 1) * target[3], target[2]))
+        self.assertIn("pass 7", str(error))
+        self.assertIn("incomplete", str(error))
+
+    def test_progressive_segmented_input(self):
+        """Short reads do not lose bytes at chunk boundaries."""
+
+        class Segmented(io.BytesIO):
+            def __init__(self, data, step):
+                super().__init__(data)
+                self.step = step
+
+            def read(self, n=-1):
+                if n is None or n < 0:
+                    n = self.step
+                return super().read(min(n, self.step))
+
+        data = self.progressive_png()
+        expected = [
+            (r.passno, r.x, r.y, r.xstep, r.count, list(r.values))
+            for r in png.Reader(bytes=data).iter_passes()
+        ]
+        for step in (1, 3, 7, 64):
+            got = [
+                (r.passno, r.x, r.y, r.xstep, r.count, list(r.values))
+                for r in png.Reader(file=Segmented(data, step)).iter_passes()
+            ]
+            self.assertEqual(got, expected)
+
+    def test_progressive_crc_still_checked(self):
+        """A bad IDAT checksum is reported even for the first rows."""
+        data = bytearray(self.progressive_png())
+        i = data.index(b"IDAT")
+        length = int.from_bytes(data[i - 4:i], "big")
+        # Corrupt the stored checksum but keep the compressed data and
+        # the decompressed rows entirely valid.
+        data[i + 4 + length] ^= 0xFF
+        reader = png.Reader(bytes=bytes(data))
+        rows = reader.iter_passes()
+        with self.assertRaises(png.ChunkError):
+            # The checksum is checked after the last pixel row.
+            list(rows)
+
+    def test_progressive_non_interlaced(self):
+        """A straightlaced image is reported as ordinary pass 1 rows."""
+        rows = self.progressive_rows(8)
+        data = topngbytes(
+            "straight.png", rows,
+            x=self.PROGRESSIVE_WIDTH, y=self.PROGRESSIVE_HEIGHT,
+            greyscale=True, bitdepth=8, interlace=False)
+        got = list(png.Reader(bytes=data).iter_passes())
+        self.assertEqual(
+            [(r.passno, r.x, r.y, r.xstep, r.count) for r in got],
+            [(1, 0, y, 1, self.PROGRESSIVE_WIDTH)
+             for y in range(self.PROGRESSIVE_HEIGHT)])
+        self.assertEqual([list(r.values) for r in got], rows)
+        # The normal read is unaffected.
+        _, _, normal, _ = png.Reader(bytes=data).read()
+        self.assertEqual([list(row) for row in normal], rows)
+
+    def test_progressive_read_passes(self):
+        """read_passes has the same rows as iter_passes."""
+        data = self.progressive_png()
+        width, height, rows, info = png.Reader(bytes=data).read_passes()
+        self.assertEqual((width, height),
+                         (self.PROGRESSIVE_WIDTH, self.PROGRESSIVE_HEIGHT))
+        self.assertTrue(info["interlace"])
+        self.assertEqual(info["bitdepth"], 4)
+        direct = [
+            (r.passno, r.x, r.y, list(r.values))
+            for r in png.Reader(bytes=data).iter_passes()
+        ]
+        progressive = [
+            (r.passno, r.x, r.y, list(r.values))
+            for r in rows
+        ]
+        self.assertEqual(direct, progressive)
+
+    def test_progressive_regular_read_unchanged(self):
+        """The normal read still returns the full matrix."""
+        data = self.progressive_png()
+        width, height, rows, _ = png.Reader(bytes=data).read()
+        self.assertEqual(width, self.PROGRESSIVE_WIDTH)
+        self.assertEqual(height, self.PROGRESSIVE_HEIGHT)
+        self.assertEqual([list(row) for row in rows],
+                         self.progressive_rows())
 
     def test_trns_array(self):
         """A type 2 PNG with tRNS chunk yields each row

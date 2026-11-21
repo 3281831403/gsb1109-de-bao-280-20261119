@@ -167,6 +167,29 @@ It isn't usually a convenient format,
 but may be just right if the source data for
 the PNG image comes from something that uses a similar format
 (for example, 1-bit BMPs, or another PNG file).
+
+Progressive reading
+-------------------
+
+An interlaced PNG is stored as seven *scan passes*.
+:meth:`Reader.iter_passes` delivers each reduced-image scanline as
+soon as its bytes have arrived, which can be used to show a preview
+while a file is still being downloaded::
+
+  for pass_row in png.Reader(filename="download.png").iter_passes():
+      print(pass_row.passno, pass_row.x, pass_row.y,
+            pass_row.count, list(pass_row.values))
+
+`passno` is the Adam7 pass number, `(x, y)` is the coordinate of the
+first pixel, `count` is the number of pixels in the row and
+`values` are the raw sample values (not rescaled).
+Passes that exist in the PNG numbering but contain no pixels are
+skipped without inventing a coordinate.  A non-interlaced image is
+reported as a succession of pass 1 rows.
+
+If the compressed data ends part-way through a row, the complete
+rows have already been delivered and :class:`PassTruncated` reports
+the pass and the region that could not be completed.
 """
 
 __version__ = "0.0.21"
@@ -187,7 +210,8 @@ import zlib
 from array import array
 
 
-__all__ = ['Image', 'Reader', 'Writer', 'write_chunks', 'from_array']
+__all__ = ['Image', 'Reader', 'Writer', 'write_chunks', 'from_array',
+           'PassRow', 'PassTruncated']
 
 
 # The PNG signature.
@@ -343,6 +367,75 @@ class ProtocolError(Error):
 
 class ChunkError(FormatError):
     pass
+
+
+class PassTruncated(FormatError):
+    """
+    Raised when the compressed image data ends before a scan pass
+    has been completely delivered.
+
+    Rows that were already yielded by :meth:`Reader.iter_passes`
+    are complete and remain valid.  The attributes identify the
+    first row that could not be completed: `passno`, `x`, `y`,
+    `xstep`, `ystep`, `count` (pixels expected in that row) and
+    `received` (complete pixels recovered from it).
+    """
+
+    def __init__(self, passno, x, y, xstep, ystep, count, received,
+                 detail=None):
+        self.passno = passno
+        self.pass_number = passno
+        self.index = passno
+        self.x = x
+        self.y = y
+        self.xstep = xstep
+        self.ystep = ystep
+        self.count = count
+        self.received = received
+        self.detail = detail
+        self.region = (x, x + max(0, count - 1) * xstep, y)
+        message = (
+            "pass %d (x=%d, y=%d, xstep=%d, ystep=%d) incomplete: "
+            "got %d of %d pixels in row at (%d, %d)"
+            % (passno, x, y, xstep, ystep, received, count, x, y))
+        if detail:
+            message += ": " + str(detail)
+        super().__init__(message)
+
+
+class PassRow(collections.namedtuple(
+        '_PassRow',
+        'passno x y xstep ystep count values planes ystart')):
+    """
+    One complete reduced-image scanline from an Adam7 pass.
+
+    `passno` is the PNG Adam7 pass number (1 to 7), including the
+    numbering of passes that contain no pixels but are skipped.
+    (`x`, `y`) is the coordinate of the first pixel in this row,
+    and each subsequent pixel is `xstep` pixels to the right.
+    `count` is the number of pixels in the row and `values` holds
+    the raw sample values, in pixel order, without rescaling.
+    `planes` is the number of values per pixel and `ystart` is the
+    first y coordinate of the pass (so that `(y - ystart)` is the
+    row number within the reduced pass image).
+    """
+
+    __slots__ = ()
+
+    @property
+    def pass_number(self):
+        return self.passno
+
+    def pixel_coordinates(self):
+        """Yield the original-image `(x, y)` coordinate of each pixel."""
+        for i in range(self.count):
+            yield self.x + i * self.xstep, self.y
+
+    def pixels(self):
+        """Yield `(x, y, values)` for each pixel in this row."""
+        planes = self.planes
+        for i, (x, y) in enumerate(self.pixel_coordinates()):
+            yield x, y, self.values[i * planes:(i + 1) * planes]
 
 
 class Default:
@@ -1374,6 +1467,19 @@ class Reader:
         else:
             raise ProtocolError("expecting filename, file or bytes array")
 
+    def _read_exact(self, size):
+        """Read up to `size` bytes, tolerating short reads.
+
+        Returns fewer bytes only at end of file.
+        """
+        data = bytearray()
+        while len(data) < size:
+            piece = self.file.read(size - len(data))
+            if not piece:
+                break
+            data.extend(piece)
+        return bytes(data)
+
     def chunk(self, lenient=False):
         """
         Read the next PNG chunk from the input file;
@@ -1396,12 +1502,12 @@ class Reader:
         length, type = self.atchunk
         self.atchunk = None
 
-        data = self.file.read(length)
+        data = self._read_exact(length)
         if len(data) != length:
             raise ChunkError(
                 'Chunk %s too short for required %i octets.'
                 % (type, length))
-        checksum = self.file.read(4)
+        checksum = self._read_exact(4)
         if len(checksum) != 4:
             raise ChunkError('Chunk %s too short for checksum.' % type)
         verify = zlib.crc32(type)
@@ -1534,6 +1640,242 @@ class Reader:
 
         return a
 
+    def _pass_ystart(self, passno):
+        if not self.interlace:
+            return 0
+        return adam7[passno - 1][1]
+
+    def _complete_pixels(self, available, count):
+        """Number of whole pixels in `available` bytes of a row.
+
+        Packed bit depths only count a pixel when all of its bits
+        are present; a final partial byte is not rounded up.
+        """
+        if self.bitdepth < 8:
+            return min(count, (available * 8) // self.bitdepth)
+        return min(count, available // int(self.psize))
+
+    def _iter_pass_rows(self):
+        """
+        Yield `(passno, x, y, xstep, ystep, count, row_size)` for
+        every reduced-image scanline, in file order.
+
+        `count` is the number of pixels in the scanline and
+        `row_size` is its size in bytes (excluding the filter byte).
+        Passes that contain no pixels are not yielded, so their
+        coordinates are never invented.
+        """
+
+        if not self.interlace:
+            for y in range(self.height):
+                yield 1, 0, y, 1, 1, self.width, self.row_bytes
+            return
+
+        for passno, (xstart, ystart, xstep, ystep) in \
+                enumerate(adam7, 1):
+            if xstart >= self.width:
+                continue
+            for y in range(ystart, self.height, ystep):
+                ppr = int(math.ceil(
+                    (self.width - xstart) / float(xstep)))
+                row_size = int(math.ceil(self.psize * ppr))
+                yield (passno, xstart, y, xstep, ystep, ppr, row_size)
+
+    def iter_passes(self, lenient=False):
+        """
+        Read the image progressively, one reduced scanline at a time.
+
+        This yields a :class:`PassRow` for every complete scanline
+        in the order that it appears in the PNG file.
+        For an interlaced image the rows are the rows of the Adam7
+        passes; `passno` is the pass number (1 to 7) and
+        (`x`, `y`) is the original-image coordinate of the first
+        pixel in the row, with `xstep` giving the horizontal spacing
+        of the remaining pixels.  For a non-interlaced image every
+        row is reported as pass 1 with `xstep` 1.
+
+        `values` contains the raw sample values, without any
+        rescaling, palette lookup or other display conversion.
+
+        The input is consumed only as far as needed to produce the
+        rows that the caller asks for.  If the caller stops early,
+        later ``IDAT`` chunks are not read.  A row is only yielded
+        when all of its bytes are available.
+
+        If the compressed data ends before all rows are complete,
+        the rows already yielded are valid.  The error that is then
+        raised is :class:`PassTruncated`, which says which pass and
+        row are incomplete.  A partial row is never returned and no
+        missing values are invented.
+        """
+
+        self.preamble(lenient=lenient)
+
+        def idat_blocks():
+            """Yield ``IDAT`` data as it arrives, in bounded pieces.
+
+            Unlike :meth:`chunks`, this tolerates the file ending in
+            the middle of a chunk so that a truncated download can
+            still deliver the rows that are already complete, and it
+            does not read a whole chunk before yielding its data.
+            """
+            while True:
+                if not self.atchunk:
+                    try:
+                        self.atchunk = self._chunk_len_type()
+                    except FormatError as e:
+                        # A download may stop after the last complete
+                        # scanline but before the next chunk header.
+                        if 'End of file' in str(e):
+                            return
+                        raise
+                    if self.atchunk is None:
+                        return
+                length, type = self.atchunk
+                self.atchunk = None
+                checksum = zlib.crc32(type)
+                remaining = length
+                if type == b'IDAT':
+                    if self.colormap and not self.plte:
+                        warnings.warn(
+                            "PLTE chunk is required before IDAT chunk")
+                    while remaining:
+                        piece = self.file.read(min(remaining, 4096))
+                        if not piece:
+                            # Truncated chunk: keep the data that arrived.
+                            return
+                        remaining -= len(piece)
+                        checksum = zlib.crc32(piece, checksum)
+                        yield bytes(piece)
+                else:
+                    while remaining:
+                        piece = self._read_exact(min(remaining, 4096))
+                        if not piece:
+                            return
+                        remaining -= len(piece)
+                        checksum = zlib.crc32(piece, checksum)
+                stored = self._read_exact(4)
+                if len(stored) != 4:
+                    return
+                verify = struct.pack('!I', checksum & 0xFFFFFFFF)
+                if stored != verify:
+                    (a, ) = struct.unpack('!I', stored)
+                    (b, ) = struct.unpack('!I', verify)
+                    message = (
+                        "Checksum error in %s chunk:"
+                        " 0x%08X != 0x%08X."
+                        % (type.decode('ascii'), a, b))
+                    if lenient:
+                        warnings.warn(message, RuntimeWarning)
+                    else:
+                        raise ChunkError(message)
+                if type == b'IEND':
+                    return
+
+        decompressor = zlib.decompressobj()
+        blocks = idat_blocks()
+        buffer = bytearray()
+        pending = bytearray()
+        exhausted = False
+
+        def pull(need):
+            """Decompress at least `need` bytes, if they exist.
+
+            Output is bounded so that a preview does not expand
+            the rest of a large ``IDAT`` chunk into memory.
+            """
+            nonlocal exhausted
+            while not exhausted and len(buffer) < need:
+                if not pending:
+                    try:
+                        pending.extend(next(blocks))
+                    except StopIteration:
+                        exhausted = True
+                        break
+                data = bytes(pending)
+                out = decompressor.decompress(
+                    data, need - len(buffer))
+                consumed = len(data) - len(decompressor.unconsumed_tail)
+                del pending[:consumed]
+                buffer.extend(out)
+                # Any remaining input is fed back on the next
+                # iteration, so an exhausted iterator means the
+                # compressed stream has ended (possibly early).
+                if not pending:
+                    exhausted = decompressor.eof
+
+        def fill(need):
+            pull(need)
+            return len(buffer) >= need
+
+        current_pass = None
+        recon = None
+        for (passno, x, y, xstep, ystep,
+                count, row_size) in self._iter_pass_rows():
+            if passno != current_pass:
+                # Filtering restarts at the first row of each pass.
+                recon = None
+                current_pass = passno
+            if not fill(row_size + 1):
+                available = max(0, len(buffer) - 1)
+                received = self._complete_pixels(available, count)
+                raise PassTruncated(
+                    passno, x, y, xstep, ystep, count, received,
+                    "compressed image data ended")
+            filter_type = buffer[0]
+            del buffer[:1]
+            scanline = bytearray(buffer[:row_size])
+            del buffer[:row_size]
+            recon = self.undo_filter(filter_type, scanline, recon)
+            values = self._bytes_to_values(recon, width=count)
+            yield PassRow(passno, x, y, xstep, ystep, count, values,
+                          self.planes, self._pass_ystart(passno))
+
+        # Reaching here means every scanline was delivered.
+        # Consume the remaining chunks so that all chunk checksums
+        # are verified, and check for unpacked data beyond the image.
+        for data in blocks:
+            if decompressor.eof:
+                continue
+            buffer.extend(decompressor.decompress(data))
+        if buffer:
+            raise FormatError(
+                'Wrong size for decompressed IDAT chunk.')
+
+    def read_passes(self, lenient=False):
+        """
+        Return ``(width, height, rows, info)`` where *rows* is an
+        iterator of :class:`PassRow` objects.
+
+        This is the progressive counterpart of :meth:`read`;
+        see :meth:`iter_passes` for the row contents and semantics.
+        """
+
+        self.preamble(lenient=lenient)
+        info = dict()
+        for attr in 'greyscale alpha planes bitdepth interlace'.split():
+            info[attr] = getattr(self, attr)
+        info['size'] = (self.width, self.height)
+        for attr in 'gamma transparent background'.split():
+            a = getattr(self, attr, None)
+            if a is not None:
+                info[attr] = a
+        if getattr(self, 'x_pixels_per_unit', None):
+            info['physical'] = Resolution(self.x_pixels_per_unit,
+                                          self.y_pixels_per_unit,
+                                          self.unit_is_meter)
+        if self.plte:
+            info['palette'] = self.palette()
+        return self.width, self.height, self.iter_passes(lenient), info
+
+    def iter_scanlines(self, lenient=False):
+        """Alias for :meth:`iter_passes`."""
+        return self.iter_passes(lenient=lenient)
+
+    def read_scanlines(self, lenient=False):
+        """Alias for :meth:`read_passes`."""
+        return self.read_passes(lenient=lenient)
+
     def _iter_bytes_to_values(self, byte_rows):
         """
         Iterator that yields each scanline;
@@ -1613,7 +1955,7 @@ class Reader:
 
         if self.signature:
             return
-        self.signature = self.file.read(8)
+        self.signature = self._read_exact(8)
         if len(self.signature) == 0:
             raise EOFError("End of PNG stream.")
         if self.signature != signature:
@@ -1650,7 +1992,7 @@ class Reader:
         If there are no more chunks, ``None`` is returned.
         """
 
-        x = self.file.read(8)
+        x = self._read_exact(8)
         if not x:
             return None
         if len(x) != 8:
