@@ -30,8 +30,18 @@ from pycel.excelutil import (
     is_address,
     iterative_eval_tracker,
     list_like,
+    NA_ERROR,
+    parse_structured_selector,
+    PyCelException,
+    REF_ERROR,
+    StructuredReferenceMappingError,
+    table_selector_address,
 )
-from pycel.excelwrapper import ExcelOpxWrapper, ExcelOpxWrapperNoData
+from pycel.excelwrapper import (
+    ExcelOpxWrapper,
+    ExcelOpxWrapperNoData,
+    _TableMappingMixin,
+)
 
 REF_START = '=_REF_("'
 REF_END = '")'
@@ -50,14 +60,23 @@ class ExcelCompiler:
 
     save_file_extensions = ('pkl', 'pickle', 'yml', 'yaml', 'json')
 
-    def __init__(self, filename=None, excel=None, plugins=None, cycles=None):
+    def __init__(self, filename=None, excel=None, plugins=None, cycles=None,
+                 table_mappings=None, structured_references=None):
         """ Build a compiler instance to organize the formula for a workbook
 
         :param filename: Excel filename to load from (xlsx or `to_file`)
         :param excel: Opened instance of ExcelWrapper or openpyxl workbook
         :param plugins: module paths for plugin lib functions
         :param cycles: Override workbook iterative calculation settings
+        :param table_mappings: explicit structured reference table mappings.
+            May be a mapping of table alias -> physical table, a mapping of
+            worksheet scope -> {alias: declaration}, or a list of
+            declarations.  A declaration can include the employee/team key
+            columns for both the template and target tables.
+        :param structured_references: alias for ``table_mappings``.
         """
+        if table_mappings is None:
+            table_mappings = structured_references
 
         self._eval = None
 
@@ -72,6 +91,23 @@ class ExcelCompiler:
             self.excel = ExcelOpxWrapper(filename=filename)
             self.excel.load()
             self.filename = filename
+
+        if table_mappings is not None and hasattr(
+                self.excel, 'set_table_mappings'):
+            self.excel.set_table_mappings(table_mappings, validate=True)
+        self.table_mappings = getattr(self.excel, 'table_mappings', tuple())
+
+        # observability for audits and tests: count formula executions and
+        # remember the cells/ranges actually read by each formula evaluation
+        self.eval_count = 0
+        self.eval_counts = collections.Counter()
+        self.read_cells = []
+        self.eval_traces = collections.defaultdict(list)
+        self._current_eval_address = None
+        self.structured_ref_errors = {}
+        self.table_reads = set()
+        self.table_ref_addresses = {}
+        self.table_ref_dependencies = {}
 
         # grab a copy of the current hash
         self._excel_file_md5_digest = self._compute_excel_file_md5_digest
@@ -95,7 +131,7 @@ class ExcelCompiler:
 
         # Setup to be able to evaluate circular references
         self.cycles = cycles
-        if hasattr(self.excel, 'workbook'):
+        if getattr(self.excel, 'workbook', None) is not None:
             if self.excel.workbook.calculation is None:
                 wb_cycles = False
             else:
@@ -159,7 +195,8 @@ class ExcelCompiler:
         if self._eval is None:
             eval_ctx = ExcelFormula.build_eval_context(
                 self._evaluate, self._evaluate_range,
-                self.log, plugins=self._plugin_modules)
+                self.log, plugins=self._plugin_modules,
+                table_evaluator=self._eval_table_reference)
 
             if self.cycles:
                 def _eval(cell, cse_array_address=None):
@@ -181,6 +218,13 @@ class ExcelCompiler:
         return next((extension for extension in cls.save_file_extensions
                      if filename.endswith(extension)), None)
 
+    def _table_layout_snapshot(self):
+        """Capture table layouts so a compiled file can be reloaded w/o Excel"""
+        excel = self.excel
+        if excel is None or not hasattr(excel, 'table_layout_snapshot'):
+            return {}
+        return excel.table_layout_snapshot()
+
     def _to_text(self, filename=None, is_json=False):
         """Serialize to a json/yaml file"""
         extra_data = {} if self.extra_data is None else self.extra_data
@@ -193,6 +237,19 @@ class ExcelCompiler:
             else:
                 return a_cell.value
 
+        extras = {}
+        if self.table_mappings:
+            extras['table_mappings'] = [
+                mapping.to_dict() for mapping in self.table_mappings]
+            extras['table_layouts'] = self._table_layout_snapshot()
+            # keep the original workbook formula text for the audit trail,
+            # even though the compiled form resolves the mapped table
+            extras['base_formulas'] = {
+                addr: cell.formula.base_formula
+                for addr, cell in self.cell_map.items()
+                if cell.formula is not None and
+                cell.formula.base_formula is not None}
+        extra_data.update(extras)
         extra_data.update(dict(
             cycles=self.cycles,
             excel_hash=self._excel_file_md5_digest,
@@ -242,14 +299,22 @@ class ExcelCompiler:
             data = YAML().load(f)
 
         excel = _CompiledImporter(filename, data)
-        excel_compiler = cls(excel=excel, cycles=data.pop('cycles', False))
+        excel_compiler = cls(
+            excel=excel, cycles=data.pop('cycles', False),
+            table_mappings=data.get('table_mappings'))
         excel.compiler = excel_compiler
+        if data.get('table_layouts'):
+            excel.restore_table_layout_snapshot(
+                data.get('table_layouts'), excel_compiler.cell_map)
 
         def add_line_numbers(cell_addr, line_number):
             formula = excel_compiler.cell_map[cell_addr].formula
             if formula is not None:
                 formula.lineno = line_number
                 formula.filename = filename
+                base = (data.get('base_formulas') or {}).get(cell_addr)
+                if base is not None:
+                    formula.base_formula = base
 
         # populate the cells
         range_todos = []
@@ -373,11 +438,21 @@ class ExcelCompiler:
         excel_compiler.excel = _CompiledImporter('', {
             'filename': excel_compiler.filename,
             'cell_map': excel_compiler.cell_map,
+            'table_mappings': (excel_compiler.extra_data or {}).get(
+                'table_mappings'),
+            'table_layouts': (excel_compiler.extra_data or {}).get(
+                'table_layouts'),
         })
         excel_compiler.range_todos = []
         excel_compiler.graph_todos = []
 
         excel_compiler._plugin_modules = plugins
+        if hasattr(excel_compiler.excel, 'set_table_mappings'):
+            excel_compiler.excel.set_table_mappings(
+                excel_compiler.extra_data.get('table_mappings')
+                if excel_compiler.extra_data else None)
+        excel_compiler.table_mappings = getattr(
+            excel_compiler.excel, 'table_mappings', tuple())
         return excel_compiler
 
     def export_to_dot(self, filename=None):
@@ -433,8 +508,18 @@ class ExcelCompiler:
                 address = flatten(AddressRange(address).resolve_range)
             address = tuple(address)
             assert len(address) == len(value)
+
+            # set all of the new values before recalculating so that a
+            # composite-key change (employee + team) is seen as one change
+            changed = []
             for addr, val in zip(address, value):
-                self.set_value(addr, val)
+                changed_cell = self._set_cell_value(addr, val)
+                if changed_cell is not None:
+                    changed.append(changed_cell)
+            for changed_cell in changed:
+                self._reset(changed_cell)
+            for addr, val in zip(address, value):
+                self._set_cell_value(addr, val)
             return
 
         elif address not in self.cell_map:
@@ -460,6 +545,19 @@ class ExcelCompiler:
             # set the value
             cell_or_range.value = value
 
+    def _set_cell_value(self, address, value):
+        """Set one cell, returning it when its value changed"""
+        if not isinstance(address, (AddressCell, AddressRange)):
+            address = AddressRange.create(address)
+        key = address.address
+        if key not in self.cell_map:
+            return None
+        cell = self.cell_map[key]
+        if cell.value == value:
+            return None
+        cell.value = value
+        return cell
+
     def _reset(self, cell):
         if cell.needs_calc:
             return
@@ -470,6 +568,332 @@ class ExcelCompiler:
             for child_cell in self.dep_graph.successors(cell):
                 if child_cell.value is not None:
                     self._reset(child_cell)
+
+    def _table_formula_static_addresses(self, cell):
+        """Physical addresses a mapped table formula depends on statically
+
+        For current-row references these are the template key cells (needed
+        to find the detail row) and the candidate target key cells.  For
+        whole-table/column/header references this is the referenced physical
+        range, so edits anywhere in it invalidate the formula.
+        """
+        result = set()
+        for table_name, selector, this_row in self._formula_table_refs(cell):
+            excel = self.excel
+            try:
+                table, sheet_name, mapping = excel.resolve_table(
+                    table_name, sheet=cell.sheet)
+            except StructuredReferenceMappingError:
+                continue
+            if table is None or mapping is None:
+                continue
+
+            if this_row:
+                key_cells, candidate_cells = \
+                    excel.table_current_row_key_cells(
+                        table_name, cell.sheet, cell.address.row)
+                result.update(str(a) for a in key_cells)
+                result.update(str(a) for a in candidate_cells)
+            else:
+                try:
+                    address = self._table_selector_address(
+                        cell, table, selector, table.sheet_name,
+                        table_name=table_name)
+                except (StructuredReferenceMappingError, PyCelException):
+                    address = None
+                if address is not None:
+                    rows = (address.resolve_range if isinstance(
+                        address, AddressRange) else ((address,),))
+                    for row in rows:
+                        for a_cell in (row if isinstance(row, tuple)
+                                       else (row,)):
+                            result.add(a_cell.address)
+
+        return result
+
+    def _formula_table_refs(self, cell):
+        """Recover (table, selector, this_row) tokens from a formula"""
+        formula = getattr(cell, 'formula', None)
+        if formula is None:
+            return ()
+
+        refs = getattr(formula, 'table_references', None)
+        if refs:
+            return tuple(refs)
+        if getattr(formula, '_table_references_scanned', False):
+            return ()
+
+        # a serialized workbook only keeps the python code; recover the
+        # table references from the _T_("table", "selector", bool) calls
+        code = formula.python_code or ''
+        recovered = []
+        marker = '_T_("'
+        search_from = 0
+        while True:
+            start = code.find(marker, search_from)
+            if start < 0:
+                break
+            index = start + len(marker)
+            end = code.find(')', index)
+            if end < 0 or end > index + 400:
+                break
+            segment = code[index:end]
+            parts = segment.split('", "', 1)
+            if len(parts) == 2:
+                table_name, rest = parts
+                selector, _, flag = rest.rpartition('", ')
+                ref = (table_name, selector, flag.strip() == 'True')
+                if ref not in recovered:
+                    recovered.append(ref)
+            search_from = end
+
+        # remember that the code was scanned, so an empty result short
+        # circuits later calls as well
+        formula._table_references_scanned = True
+        formula.table_references = recovered
+        return tuple(recovered)
+
+    def _refresh_table_dependencies(self, cell):
+        """Rewire a mapped table formula's dynamic current-row dependency
+
+        The template's current-row formula only depends on the detail row
+        found for this template row's current composite key.  When the key
+        changes, the old detail row must stop invalidating it and the new
+        detail row must start invalidating it.  If the key no longer matches
+        (or becomes ambiguous), no current-row detail dependency remains.
+        """
+        table_refs = self._formula_table_refs(cell)
+        if not table_refs:
+            return
+
+        # materialize the static dependencies (template key cells and any
+        # candidate target key cells) so set_value on a key is observed
+        for address in self._table_formula_static_addresses(cell):
+            if address in self.cell_map:
+                self.dep_graph.add_edge(self.cell_map[address], cell)
+
+        for table_name, selector, this_row in table_refs:
+            if not this_row:
+                continue
+            try:
+                table, sheet_name, mapping = self.excel.resolve_table(
+                    table_name, sheet=cell.sheet)
+            except StructuredReferenceMappingError:
+                continue
+            if mapping is None:
+                continue
+
+            key = self._table_ref_key(
+                cell, table_name, selector, mapping, this_row=True)
+            target = self.table_ref_addresses.get(key)
+
+            # remove stale current-row edges from the same mapped reference
+            previous = self.table_ref_dependencies.get(key)
+            if previous is not None and previous != target:
+                for old in (previous.resolve_range
+                            if isinstance(previous, AddressRange)
+                            else ((previous,),)):
+                    for old_cell in (old if isinstance(old, tuple)
+                                     else (old,)):
+                        old_cell = self.cell_map.get(old_cell.address)
+                        if old_cell is not None and self.dep_graph.has_edge(
+                                old_cell, cell):
+                            self.dep_graph.remove_edge(old_cell, cell)
+
+            if target is None:
+                self.table_ref_dependencies.pop(key, None)
+                continue
+
+            cells = (target.resolve_range if isinstance(
+                target, AddressRange) else ((target,),))
+            for row in cells:
+                for target_cell in (row if isinstance(row, tuple) else (row,)):
+                    if target_cell.address in self.cell_map:
+                        self.dep_graph.add_edge(
+                            self.cell_map[target_cell.address], cell)
+            self.table_ref_dependencies[key] = target
+
+    def _eval_table_reference(self, cell, table_name, selector, this_row):
+        """Evaluate a structured table reference, following any mapping
+
+        Whole table / column / header / totals references take the physical
+        target table layout.  A mapped ``#This Row`` reference looks up the
+        detail row by the template row's employee + team composite key; an
+        unmapped or unqualified one keeps the historical physical row.
+
+        The returned value is an AddressCell or AddressRange so the caller's
+        `_evaluate`/`_evaluate_range` machinery sees the physical address.
+        """
+        excel = self.excel
+        resolver = getattr(excel, 'resolve_table', None)
+        if resolver is None:
+            return self._table_error_value(
+                cell, 'workbook has no table support', REF_ERROR)
+
+        sheet = cell.sheet
+        try:
+            table, sheet_name, mapping = resolver(table_name, sheet=sheet)
+        except StructuredReferenceMappingError as exc:
+            return self._table_error_value(cell, str(exc), REF_ERROR)
+
+        if table is None:
+            reason = f'table {table_name!r} not found in scope {sheet!r}'
+            return self._table_error_value(cell, reason, REF_ERROR)
+
+        if mapping is None:
+            # preserve the historical physical-row semantics
+            target_sheet = sheet_name
+            use_row = cell.address.row if this_row else None
+        else:
+            target_sheet = table.sheet_name
+            use_row = None
+
+        if this_row and mapping is not None:
+            address, reason = self._table_current_row_address(
+                cell, table_name, selector, mapping)
+            if address is None:
+                self._clear_table_ref(cell, table_name, mapping)
+                return self._table_error_value(cell, reason, NA_ERROR)
+            return self._table_address_value(address)
+
+        if this_row:
+            address = self._table_selector_address(
+                cell, table, selector, target_sheet, row=use_row)
+            if address is None:
+                reason = (f'column not found for {table_name}[{selector}] '
+                          f'in table {table.name!r} on {target_sheet!r}')
+                return self._table_error_value(cell, reason, REF_ERROR)
+            return self._table_address_value(address)
+
+        address = self._table_selector_address(
+            cell, table, selector, target_sheet)
+        if address is None:
+            reason = (f'column not found for {table_name}[{selector}] '
+                      f'in table {table.name!r} on {target_sheet!r}')
+            return self._table_error_value(cell, reason, REF_ERROR)
+        return self._table_address_value(address)
+
+    def _table_error_value(self, cell, reason, error_code):
+        """Record why a table reference failed, and give this cell an error
+
+        Other cells in the workbook continue to evaluate normally.
+        """
+        self.structured_ref_errors[str(cell.address)] = reason
+        return error_code
+
+    def _clear_table_ref(self, cell, table_name, mapping):
+        """Forget a previous current-row match for this cell reference
+
+        The dependency edges are removed by `_refresh_table_dependencies`,
+        which still needs to see the last matched target.
+        """
+        for key in list(self.table_ref_addresses):
+            if key[0] == cell.address.address and key[1] == table_name:
+                self.table_ref_addresses.pop(key, None)
+        self.structured_ref_errors.pop(str(cell.address), None)
+
+    def _table_address_value(self, address):
+        if address.is_range:
+            return self._evaluate_range(address.address)
+        return self._evaluate(address.address)
+
+    def _table_current_row_address(self, cell, table_name, selector, mapping):
+        excel = self.excel
+        table, sheet_name, _ = excel.resolve_table(
+            table_name, sheet=cell.sheet, mapping=mapping)
+
+        columns = list(table.columns)
+        rows, start_col, end_col = parse_structured_selector(
+            selector, f'{table_name}[{selector}]')
+        if rows != '#This Row':
+            return None, f'not a current row reference: {table_name}[{selector}]'
+
+        if end_col is None:
+            column_indices = tuple(range(len(columns)))
+        else:
+            try:
+                first = columns.index(end_col)
+            except ValueError:
+                return None, (
+                    f'column {end_col!r} not found in {columns!r}')
+            if start_col is None:
+                column_indices = (first,)
+            else:
+                try:
+                    last = columns.index(start_col)
+                except ValueError:
+                    return None, (
+                        f'column {start_col!r} not found in {columns!r}')
+                column_indices = tuple(range(
+                    min(first, last), max(first, last) + 1))
+
+        return self._table_current_row_address_for_row(
+            cell, table_name, selector, mapping, column_indices)
+
+    def _table_current_row_address_for_row(self, cell, table_name, selector,
+                                           mapping, column_indices):
+        excel = self.excel
+        table, sheet_name, _ = excel.resolve_table(
+            table_name, sheet=cell.sheet, mapping=mapping)
+
+        def value_at(a_sheet, col_idx, a_row):
+            address = AddressCell(
+                (col_idx, a_row, col_idx, a_row), sheet=a_sheet)
+            self._note_table_read(address)
+            if address.address in self.cell_map:
+                return self._evaluate(address.address)
+            return excel._table_value(a_sheet, col_idx, a_row)
+
+        address, reason = excel.table_current_row(
+            table_name, cell.sheet, cell.address.row,
+            keys=mapping.template_keys, target_keys=mapping.target_keys,
+            value_getter=value_at)
+        if address is None:
+            return None, reason
+
+        row = address.row
+        addresses = tuple(
+            AddressCell((table.min_col + index, row,
+                         table.min_col + index, row),
+                        sheet=table.sheet_name)
+            for index in column_indices)
+        if len(addresses) == 1:
+            result = addresses[0]
+        else:
+            result = AddressRange(
+                (addresses[0].col_idx, row, addresses[-1].col_idx, row),
+                sheet=table.sheet_name)
+
+        # remember the dynamic dependency on the matched physical detail row
+        ref = (cell.address.address, table_name, '#This Row', mapping.scope)
+        self.table_ref_addresses[ref] = result
+        self.structured_ref_errors.pop(str(cell.address), None)
+        self._note_table_read(result)
+        return result, None
+
+    def _table_ref_key(self, cell, table_name, selector, mapping,
+                       this_row=False):
+        if this_row:
+            return (cell.address.address, table_name, '#This Row',
+                    mapping.scope)
+        return (cell.address.address, table_name, selector, mapping.scope)
+
+    def _note_table_read(self, address):
+        self.table_reads.add(str(address))
+
+    def _table_selector_address(self, cell, table, selector, sheet, row=None,
+                                table_name=None):
+        try:
+            return table_selector_address(
+                table, selector, sheet=sheet, row=row, cell=cell,
+                table_name=table_name)
+        except PyCelException as exc:
+            self.structured_ref_errors[str(cell.address)] = str(exc)
+            return None
+
+    @staticmethod
+    def _table_addresses_to_value(addresses):
+        return addresses
 
     def value_tree_str(self, address, indent=0):
         iterative_eval_tracker.inc_iteration_number()
@@ -767,6 +1191,7 @@ class ExcelCompiler:
         if address in ERROR_CODES:
             return address
 
+        self._record_read(address)
         cell_range = self.cell_map.get(address)
         if cell_range is None:
             # we don't save the _CellRange values in the text format files
@@ -799,6 +1224,7 @@ class ExcelCompiler:
 
     def _evaluate(self, address):
         """Evaluate a single cell"""
+        self._record_read(address)
         if address not in self.cell_map:
             # INDIRECT() and OFFSET() can produce addresses we don't already have loaded
             self._gen_graph(address)
@@ -811,7 +1237,21 @@ class ExcelCompiler:
 
             elif cell.python_code:
                 self.log.debug(f"Evaluating: {address}, {cell.python_code}")
-                value = self.eval(cell)
+                self._count_eval(cell)
+                self._current_eval_address = address
+                # a compiled workbook does not contain the template key
+                # cells yet; materialize them before looking up the detail
+                for static_address in self._table_formula_static_addresses(
+                        cell):
+                    if static_address not in self.cell_map:
+                        try:
+                            self._gen_graph(static_address)
+                        except (ValueError, KeyError, AssertionError):
+                            pass
+                try:
+                    value = self.eval(cell)
+                finally:
+                    self._current_eval_address = None
                 if is_address(value):
                     # eval produced an address (aka: a reference)
                     if value.is_range:
@@ -835,7 +1275,24 @@ class ExcelCompiler:
                 cell.value = (value[0][0] if list_like(value[0]) else value[0]
                               ) if list_like(value) else value
 
+            if cell.formula is not None:
+                self._refresh_table_dependencies(cell)
+
         return cell.value
+
+    def _count_eval(self, cell):
+        self.eval_count += 1
+        self.eval_counts[cell.address.address] += 1
+        self.eval_traces[cell.address.address].append(
+            getattr(cell.formula, 'base_formula', None))
+
+    def _record_read(self, address):
+        address = str(address)
+        self.read_cells.append(address)
+        if self._current_eval_address is not None:
+            self.eval_traces.setdefault(
+                self._current_eval_address, []).append(address)
+        self.table_reads.add(address)
 
     def _evaluate_non_iterative(self, address):
         """ evaluate a cell or cells in the spreadsheet
@@ -1187,7 +1644,7 @@ class _CycleCell(_Cell):
         return not self.wip and not iterative_eval_tracker.is_calced(self)
 
 
-class _CompiledImporter:
+class _CompiledImporter(_TableMappingMixin):
     """Emulate the excel_wrapper for serialized files"""
     def __init__(self, filename, file_data):
         # take the workbook filename from the deserialized data if available
@@ -1196,6 +1653,18 @@ class _CompiledImporter:
             'filename', filename.rsplit('.', maxsplit=1)[0])
         self.cell_map = file_data['cell_map']
         self.compiler = None
+        self._layout_tables = None
+        self._layout_value = None
+        self.table_mappings = tuple()
+        self._table_mapping_index = {}
+        self._table_layouts = {}
+        self.set_table_mappings(file_data.get('table_mappings'))
+        if file_data.get('table_layouts'):
+            self.restore_table_layout_snapshot(
+                file_data['table_layouts'], self.cell_map)
+
+    def _historical_table(self, table_name):
+        return None, None
 
     def get_range(self, address):
         cell = self._get_cell(address)

@@ -72,6 +72,52 @@ graph plotting/export, trimming the graph down to only the cells needed
 for a given input/output, and validating compiled calculations against
 the values already stored in the workbook.
 
+**Structured reference table mappings:**
+
+Workbooks sometimes keep writing a template table name (for example
+``Payroll``) even though the real data table lives on another sheet and
+uses different employee/team column names.  Pass ``table_mappings`` to
+``ExcelCompiler`` to map those names explicitly::
+
+    excel = ExcelCompiler(
+        filename='payroll.xlsx',
+        table_mappings=[
+            dict(alias='Payroll', scope='East',
+                 target='EastPay', target_sheet='EastSalary',
+                 template_table='EastTemplate', template_sheet='East',
+                 template_keys=('Employee', 'Team'),
+                 target_keys=('Employee', 'Team')),
+            dict(alias='Payroll', scope='West',
+                 target='WestPay', target_sheet='WestSalary',
+                 template_table='WestTemplate', template_sheet='West',
+                 template_keys=('Employee', 'Team'),
+                 target_keys=('EmpNo', 'Dept')),
+        ],
+    )
+
+A mapping may also be a workbook-wide ``{alias: declaration}`` dict (used
+when there is only one template sheet) or a ``{scope: {alias: ...}}``
+dict.  For a mapped table:
+
+* Whole-table, column, header and totals references use the physical
+  target table's layout.
+* ``Payroll[@Amount]`` looks up the detail row by the composite
+  employee+team key of the template row, never by row number.
+* An unqualified ``[@Department]`` keeps referring to the physical
+  template row.
+* The compiled file records the mappings and table layouts, so it can be
+  reloaded without the original workbook.  ``compiler.structured_ref_errors``
+  explains any cell whose key matched no row or more than one row.
+
+Unmapped workbooks, and formulas that use a real table name directly,
+keep their original behavior, and the displayed/original formula text
+still shows ``Payroll``.
+
+See ``example/example.py`` for a more complete walkthrough, including
+graph plotting/export, trimming the graph down to only the cells needed
+for a given input/output, and validating compiled calculations against
+the values already stored in the workbook.
+
 **The good:**
 
 All the main mathematical functions (``SIN``, ``COS``, ``ATAN2``, ...) and

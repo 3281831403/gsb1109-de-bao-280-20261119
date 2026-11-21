@@ -114,6 +114,398 @@ class PyCelException(Exception):
     """Base class for PyCel errors"""
 
 
+class StructuredReferenceMappingError(PyCelException):
+    """A structured reference table mapping is ambiguous or inconsistent"""
+
+
+def _column_names(value):
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return (value, )
+    if isinstance(value, (tuple, list)):
+        return tuple(str(v) for v in value)
+    return (str(value), )
+
+
+def _first_present(mapping, names, default=None):
+    for name in names:
+        if name in mapping and mapping[name] is not None:
+            return mapping[name]
+    return default
+
+
+def _keys_from_declaration(declaration):
+    """Normalize the many convenient ways of declaring lookup key columns"""
+    if not isinstance(declaration, dict):
+        if (isinstance(declaration, (tuple, list)) and len(declaration) == 2
+                and all(isinstance(v, (tuple, list))
+                        for v in declaration)):
+            template_keys = _column_names(declaration[0])
+            target_keys = _column_names(declaration[1])
+            if template_keys or target_keys:
+                return template_keys, target_keys
+        if isinstance(declaration, str):
+            return (declaration, ), (declaration, )
+        if (isinstance(declaration, (tuple, list)) and declaration and
+                all(isinstance(v, str) for v in declaration)):
+            keys = tuple(declaration)
+            return keys, keys
+        return None, None
+
+    template_keys = _column_names(
+        _first_present(declaration, (
+            'template_columns', 'template_key_columns', 'template_key',
+            'template_match_columns', 'template_lookup_columns')))
+    target_keys = _column_names(
+        _first_present(declaration, (
+            'target_columns', 'target_key_columns', 'target_key',
+            'target_match_columns', 'target_lookup_columns')))
+
+    # a nested key declaration is the only place 'template'/'target'
+    # unambiguously mean key columns (elsewhere they name tables)
+    keys = declaration.get('keys', declaration.get('key_columns',
+                                                   declaration.get('match_keys')))
+    if keys is not None and isinstance(keys, dict):
+        return _keys_from_declaration(keys)
+
+    if 'template_keys' in declaration or 'target_keys' in declaration:
+        template_keys = template_keys or _column_names(
+            declaration.get('template_keys'))
+        target_keys = target_keys or _column_names(
+            declaration.get('target_keys'))
+    if template_keys or target_keys:
+        return template_keys, target_keys
+
+    # {'Employee': 'EmpID', 'Team': 'Dept'} uses employee/team column names
+    if (declaration and
+            all(isinstance(v, str) for v in declaration.values()) and
+            'template' not in declaration and 'target' not in declaration and
+            'employee' not in declaration and 'team' not in declaration and
+            'alias' not in declaration and 'name' not in declaration):
+        return (tuple(str(k) for k in declaration),
+                tuple(str(v) for v in declaration.values()))
+
+    if template_keys:
+        return template_keys, template_keys
+    if target_keys:
+        return target_keys, target_keys
+
+    if keys is not None:
+        if isinstance(keys, str):
+            keys = (keys, )
+        templates, targets = [], []
+        for item in keys:
+            if isinstance(item, dict):
+                t = item.get('template') or item.get('source')
+                g = item.get('target') or item.get('destination')
+                templates.append(t)
+                targets.append(g)
+            elif isinstance(item, (tuple, list)) and len(item) == 2 and all(
+                    isinstance(v, str) for v in item):
+                t, g = item
+                templates.append(t)
+                targets.append(g)
+            else:
+                t = g = item
+                templates.append(t)
+                targets.append(g)
+        if (templates and any(t is None for t in templates)) or (
+                targets and any(t is None for t in targets)):
+            return None, None
+        return tuple(templates), tuple(targets)
+
+    return None, None
+
+
+def _keys_from_employee_team(declaration):
+    employee = declaration.get('employee')
+    team = declaration.get('team')
+    if isinstance(employee, str) and isinstance(team, str) and (
+            'template' not in declaration and 'target' not in declaration):
+        return (employee, team), (employee, team)
+
+    result = ([], [])
+
+    def add(value):
+        if value is None:
+            return
+        if isinstance(value, str):
+            result[0].append(value)
+            result[1].append(value)
+        elif isinstance(value, (tuple, list)) and len(value) == 2:
+            result[0].append(value[0])
+            result[1].append(value[1])
+        elif isinstance(value, dict):
+            result[0].append(value.get('template') or value.get('source'))
+            result[1].append(value.get('target') or value.get('destination'))
+
+    add(employee)
+    add(team)
+    if result[0]:
+        return tuple(result[0]), tuple(result[1])
+    return None, None
+
+
+class StructuredReferenceMapping:
+    """An alias for a physical table used by structured references
+
+    The alias is what appears in the workbook formula (for example
+    ``Payroll``); the target is the table that actually holds the data.
+    The mapping also describes how a template row is matched into the target
+    table (employee and team key columns).
+    """
+
+    def __init__(self, alias, target_table, scope=None, target_sheet=None,
+                 template_keys=None, target_keys=None, template_table=None,
+                 template_sheet=None):
+        self.alias = str(alias)
+        self.target_table = str(target_table)
+        self.scope = str(scope) if scope else None
+        self.target_sheet = target_sheet or None
+        self.template_keys = _column_names(template_keys)
+        self.target_keys = _column_names(target_keys)
+        self.template_table = template_table or None
+        self.template_sheet = template_sheet or None
+
+    @property
+    def key(self):
+        return self.alias.lower(), self.scope
+
+    @property
+    def display(self):
+        scope = self.scope if self.scope is not None else '<workbook>'
+        target_sheet = self.target_sheet or '<any>'
+        return (f"alias {self.alias!r} in scope {scope!r} -> table "
+                f"{self.target_table!r} on sheet {target_sheet!r}")
+
+    def to_dict(self):
+        return dict(
+            alias=self.alias,
+            target_table=self.target_table,
+            scope=self.scope,
+            target_sheet=self.target_sheet,
+            template_keys=self.template_keys,
+            target_keys=self.target_keys,
+            template_table=self.template_table,
+            template_sheet=self.template_sheet,
+        )
+
+    @classmethod
+    def from_spec(cls, alias, spec, scope=None):
+        """Build a mapping from one of several convenient declarations"""
+        if isinstance(spec, cls):
+            if spec.scope is None and scope is not None:
+                spec = cls(**dict(spec.to_dict(), scope=scope))
+            return spec
+
+        if isinstance(spec, str):
+            return cls(alias, spec, scope=scope)
+
+        if isinstance(spec, (tuple, list)):
+            # (target_table, template_keys, target_keys) or
+            # ((target_sheet, target_table), keys)
+            target = spec[0]
+            target_sheet = None
+            if isinstance(target, (tuple, list)) and len(target) == 2:
+                target_sheet, target = target
+            template_keys = target_keys = None
+            rest = list(spec[1:])
+            for item in rest:
+                tk, gk = _keys_from_declaration(item)
+                if tk or gk:
+                    template_keys, target_keys = tk, gk
+                    break
+            return cls(alias, target, scope=scope,
+                       target_sheet=target_sheet,
+                       template_keys=template_keys, target_keys=target_keys)
+
+        if not isinstance(spec, dict):
+            raise StructuredReferenceMappingError(
+                f"Unknown table mapping declaration for {alias!r}: {spec!r}")
+
+        alias = spec.get('alias') or spec.get('name') or alias
+        scope = spec.get('scope', spec.get('template_sheet',
+                                           spec.get('model_sheet', scope)))
+        target = _first_present(spec, (
+            'target_table', 'target', 'table', 'physical_table', 'source',
+            'salary_table', 'target_name'))
+        target_sheet = _first_present(spec, (
+            'target_sheet', 'table_sheet', 'physical_sheet', 'salary_sheet',
+            'target_worksheet'))
+        if isinstance(target, (tuple, list)) and len(target) == 2:
+            target_sheet, target = target
+        if target is None:
+            raise StructuredReferenceMappingError(
+                f"No target table declared for mapping {alias!r} "
+                f"in scope {scope!r}")
+
+        if (scope is None and spec.get('sheet') is not None and
+                target_sheet is None):
+            # A lone 'sheet' is most useful as the scope of the formula.
+            scope = spec.get('sheet')
+
+        template_table = _first_present(spec, (
+            'template_table', 'entity_table', 'template',
+            'template_table_name'))
+        if isinstance(template_table, dict):
+            template_sheet = template_table.get('sheet')
+            template_table = (template_table.get('table') or
+                              template_table.get('name'))
+        else:
+            template_sheet = spec.get('template_scope'
+                                      if 'template_scope' in spec else
+                                      'entity_sheet')
+        if isinstance(template_table, (tuple, list)) and len(template_table) == 2:
+            template_sheet, template_table = template_table
+
+        if template_sheet is None:
+            template_sheet = spec.get('template_sheet')
+
+        template_keys, target_keys = _keys_from_declaration(spec)
+        if not (template_keys and target_keys):
+            template_keys, target_keys = _keys_from_employee_team(spec)
+
+        return cls(alias, target, scope=scope, target_sheet=target_sheet,
+                   template_keys=template_keys, target_keys=target_keys,
+                   template_table=template_table,
+                   template_sheet=template_sheet)
+
+
+def _looks_like_mapping_spec(value):
+    return isinstance(value, dict) and bool({
+        'alias', 'name', 'target', 'target_table', 'table', 'physical_table',
+        'source', 'salary_table', 'keys', 'template_keys', 'target_keys',
+        'employee', 'team', 'scope', 'template_sheet',
+    } & set(value))
+
+
+def normalize_table_mappings(mappings, sheet_names=()):
+    """Normalize the many accepted mapping declarations into a tuple
+
+    Accepted forms include an alias -> target table dict, a scope -> alias ->
+    declaration dict, and a list of declaration dicts.
+    """
+    if not mappings:
+        return tuple()
+
+    sheet_names = {str(s).lower() for s in sheet_names}
+    result = []
+
+    def add(alias, spec, scope=None):
+        result.append(StructuredReferenceMapping.from_spec(alias, spec, scope))
+
+    if isinstance(mappings, StructuredReferenceMapping):
+        result.append(mappings)
+    elif isinstance(mappings, (tuple, list)):
+        for item in mappings:
+            if isinstance(item, StructuredReferenceMapping):
+                result.append(item)
+            elif isinstance(item, (tuple, list)) and len(item) == 2:
+                add(item[0], item[1])
+            elif isinstance(item, dict):
+                add(item.get('alias') or item.get('name'), item)
+            else:
+                raise StructuredReferenceMappingError(
+                    f"Unknown table mapping: {item!r}")
+    elif isinstance(mappings, dict):
+        if _looks_like_mapping_spec(mappings):
+            add(mappings.get('alias') or mappings.get('name'), mappings)
+        else:
+            for key, value in mappings.items():
+                if isinstance(key, (tuple, list)) and len(key) == 2:
+                    add(key[1], value, scope=key[0])
+                elif (isinstance(key, str) and key.lower() in sheet_names and
+                      isinstance(value, (dict, list, tuple)) and
+                      not _looks_like_mapping_spec(value)):
+                    # scope -> {alias: declaration}
+                    if isinstance(value, dict):
+                        for alias, spec in value.items():
+                            add(alias, spec, scope=key)
+                    else:
+                        for item in value:
+                            add(item.get('alias') or item.get('name'), item,
+                                scope=key)
+                else:
+                    add(key, value)
+    else:
+        raise StructuredReferenceMappingError(
+            f"Unknown table mappings: {mappings!r}")
+
+    # detect ambiguous mappings (same alias and scope to different tables)
+    by_key = {}
+    for mapping in result:
+        by_key.setdefault(mapping.key, []).append(mapping)
+
+    for (alias, scope), items in by_key.items():
+        targets = {(m.target_table.lower(), m.target_sheet)
+                   for m in items}
+        if len(targets) > 1:
+            scope_str = scope if scope is not None else '<workbook>'
+            details = ', '.join(m.display for m in items)
+            raise StructuredReferenceMappingError(
+                f"Conflicting mappings for table {alias!r} in scope "
+                f"{scope_str!r}: {details}")
+
+    return tuple(result)
+
+
+def validate_table_mappings(mappings, real_tables):
+    """Detect aliases that collide with a different real table
+
+    The alias is visible in its scope.  A *different* real table with the
+    same name in that scope (or workbook-wide for an unscoped mapping)
+    would make the formula ambiguous, so report both the table and the
+    scope.  The declared template table and the target table are allowed:
+    an alias commonly shadows the template table with the physical table.
+
+    :param mappings: normalized StructuredReferenceMapping instances
+    :param real_tables: iterable of (table_name, sheet_name)
+    :raises StructuredReferenceMappingError: naming the table and scope
+    """
+    def norm(value):
+        return str(value).lower() if value is not None else None
+
+    real = {(norm(name), str(sheet)) for name, sheet in real_tables}
+    for mapping in mappings:
+        alias = norm(mapping.alias)
+        allowed = {(norm(mapping.target_table), mapping.target_sheet)}
+        if mapping.template_table:
+            allowed.add((norm(mapping.template_table),
+                         mapping.template_sheet or mapping.scope))
+
+        collisions = []
+        for name, sheet in real:
+            if name != alias:
+                continue
+            if (name, sheet) in allowed:
+                continue
+            if mapping.scope is None or sheet == mapping.scope:
+                collisions.append((name, sheet))
+
+        if collisions:
+            details = ', '.join(
+                f'table {name!r} on sheet {sheet!r}'
+                for name, sheet in sorted(collisions))
+            scope_str = mapping.scope if mapping.scope is not None else (
+                '<workbook>')
+            raise StructuredReferenceMappingError(
+                f"Mapping alias {mapping.alias!r} in scope {scope_str!r} "
+                f"conflicts with {details}")
+
+
+def _key_column_indices(columns, keys):
+    columns = tuple(columns)
+    lower = {str(c).lower(): i for i, c in enumerate(columns)}
+    indices = []
+    for key in keys:
+        index = lower.get(str(key).lower())
+        if index is None:
+            return None
+        indices.append(index)
+    return tuple(indices)
+
+
 class AddressMixin:
 
     def __str__(self):
@@ -564,7 +956,69 @@ def split_sheetname(address, sheet=''):
     return sheet or sh, address
 
 
-def structured_reference_boundaries(address, cell=None):
+def parse_structured_selector(selector, address=None):
+    """Parse the part of a structured reference inside the outer brackets
+
+    :param selector: the text inside the table reference brackets
+    :param address: optional full reference, used for error messages
+    :return: (rows, start_col, end_col)
+    """
+    if not selector:
+        # all columns and the data rows
+        return None, None, None
+
+    selector_match = TABLE_SELECTOR_RE.match(selector)
+    if selector_match is None:
+        raise PyCelException(
+            f"Unknown Structured Reference Selector: {selector}")
+
+    row_or_column = selector_match.group('row_or_column')
+    this_row_column = selector_match.group('this_row_column')
+
+    if row_or_column:
+        rows = start_col = None
+        end_col = row_or_column
+
+    elif this_row_column:
+        rows = '#This Row'
+        start_col = None
+        end_col = this_row_column
+
+    else:
+        rows = selector_match.group('rows')
+        start_col = selector_match.group('start_col')
+        end_col = selector_match.group('end_col')
+
+        if not rows:
+            rows = None
+
+        else:
+            assert '[' in rows
+            rows = [r.split(']')[0] for r in rows.split('[')[1:]]
+            if len(rows) != 1:
+                # not currently supporting multiple row selects
+                raise PyCelException(
+                    f"Unknown Structured Reference Rows: "
+                    f"{address or selector}")
+
+            rows = rows[0]
+
+    if end_col.startswith('#'):
+        # end_col collects the single field case
+        assert rows is None and start_col is None
+        rows = end_col
+        end_col = None
+
+    elif end_col.startswith('@'):
+        rows = '#This Row'
+        end_col = end_col[1:]
+        if len(end_col) == 0:
+            end_col = start_col
+
+    return rows, start_col, end_col
+
+
+def structured_reference_boundaries(address, cell=None, use_mapping=True):
     # Excel reference: https://support.microsoft.com/en-us/office/
     #   Using-structured-references-with-Excel-tables-
     #   F5ED2452-2337-4F71-BED3-C8AE6D2B276E
@@ -577,128 +1031,133 @@ def structured_reference_boundaries(address, cell=None):
         raise PyCelException(f"Must pass cell for Structured Reference {address}")
 
     name = match.group('table_name')
-    table, sheet = cell.excel.table(name)
+    table = sheet = None
+    resolve_table = getattr(type(cell.excel), 'resolve_table', None)
+    if use_mapping and resolve_table is not None:
+        try:
+            resolved = cell.excel.resolve_table(
+                name, sheet=cell.address.sheet)
+            table, sheet = resolved[0], resolved[1]
+        except (AttributeError, TypeError, ValueError, IndexError):
+            table = sheet = None
 
     if table is None:
-        raise PyCelException(f"Table {name} not found for Structured Reference: {address}")
+        table, sheet = cell.excel.table(name)
 
-    boundaries = openpyxl_range_boundaries(table.ref)
-    assert None not in boundaries
+    if table is None:
+        raise PyCelException(
+            f"Table {name} not found for Structured Reference: {address}")
 
     selector = match.group('table_selector')
+    result = table_selector_address(
+        table, selector, sheet=sheet or cell.address.sheet, cell=cell,
+        table_name=name)
+    if result is None:
+        raise PyCelException(
+            f"Column or rows not found for Structured Reference: {address}")
 
-    if not selector:
-        # all columns and the data rows
-        rows, start_col, end_col = None, None, None
+    return (result.start.col_idx, result.start.row,
+            result.end.col_idx, result.end.row), sheet
 
+
+def _structured_table_bounds(table):
+    if hasattr(table, 'min_col') and isinstance(
+            getattr(table, 'min_col'), int):
+        return table.min_col, table.min_row, table.max_col, table.max_row
+    return openpyxl_range_boundaries(table.ref)
+
+
+def _structured_table_headers(table):
+    if hasattr(table, 'header_rows') and isinstance(
+            getattr(table, 'header_rows'), int):
+        return table.header_rows or 0
+    return table.headerRowCount if table.headerRowCount else 0
+
+
+def _structured_table_totals(table):
+    if hasattr(table, 'totals_rows') and isinstance(
+            getattr(table, 'totals_rows'), int):
+        return table.totals_rows or 0
+    return table.totalsRowCount if table.totalsRowCount else 0
+
+
+def _structured_table_columns(table):
+    columns = getattr(table, 'columns', None)
+    if columns is not None and isinstance(columns, (tuple, list)):
+        return tuple(columns)
+    return tuple(c.name for c in table.tableColumns)
+
+
+def table_selector_address(table, selector, sheet=None, row=None,
+                           cell=None, table_name=None):
+    """Resolve a structured selector against a physical table's layout
+
+    The table may be an openpyxl Table or a compiler PhysicalTable.  Returns
+    an AddressCell or AddressRange.
+    """
+    columns = list(_structured_table_columns(table))
+    rows, start_col, end_col = parse_structured_selector(
+        selector, f'{(table_name or getattr(table, "name", "table"))}'
+                  f'[{selector}]')
+    min_col_bound, min_row_bound, max_col_bound, max_row_bound = \
+        _structured_table_bounds(table)
+    headers = _structured_table_headers(table)
+    totals = _structured_table_totals(table)
+
+    if rows is None or rows == '#Data':
+        min_row = min_row_bound + headers
+        max_row = max_row_bound - totals
+    elif rows == '#All':
+        min_row, max_row = min_row_bound, max_row_bound
+    elif rows == '#Headers':
+        min_row = min_row_bound
+        max_row = min_row_bound + headers - 1
+    elif rows == '#Totals':
+        min_row = max_row_bound - totals + 1
+        max_row = max_row_bound
+    elif rows == '#This Row':
+        if row is None:
+            if cell is None:
+                return None
+            row = cell.address.row
+        min_row = max_row = row
     else:
-        selector_match = TABLE_SELECTOR_RE.match(selector)
-        if selector_match is None:
-            raise PyCelException(f"Unknown Structured Reference Selector: {selector}")
-
-        row_or_column = selector_match.group('row_or_column')
-        this_row_column = selector_match.group('this_row_column')
-
-        if row_or_column:
-            rows = start_col = None
-            end_col = row_or_column
-
-        elif this_row_column:
-            rows = '#This Row'
-            start_col = None
-            end_col = this_row_column
-
-        else:
-            rows = selector_match.group('rows')
-            start_col = selector_match.group('start_col')
-            end_col = selector_match.group('end_col')
-
-            if not rows:
-                rows = None
-
-            else:
-                assert '[' in rows
-                rows = [r.split(']')[0] for r in rows.split('[')[1:]]
-                if len(rows) != 1:
-                    # not currently supporting multiple row selects
-                    raise PyCelException(f"Unknown Structured Reference Rows: {address}")
-
-                rows = rows[0]
-
-        if end_col.startswith('#'):
-            # end_col collects the single field case
-            assert rows is None and start_col is None
-            rows = end_col
-            end_col = None
-
-        elif end_col.startswith('@'):
-            rows = '#This Row'
-            end_col = end_col[1:]
-            if len(end_col) == 0:
-                end_col = start_col
-
-    if rows is None:
-        # skip the headers and footers
-        min_row = boundaries[1] + (
-            table.headerRowCount if table.headerRowCount else 0)
-        max_row = boundaries[3] - (
-            table.totalsRowCount if table.totalsRowCount else 0)
-
-    else:
-        if rows == '#All':
-            min_row, max_row = boundaries[1], boundaries[3]
-
-        elif rows == '#Data':
-            min_row = boundaries[1] + (
-                table.headerRowCount if table.headerRowCount else 0)
-            max_row = boundaries[3] - (
-                table.totalsRowCount if table.totalsRowCount else 0)
-
-        elif rows == '#Headers':
-            min_row = boundaries[1]
-            max_row = boundaries[1] + (
-                table.headerRowCount if table.headerRowCount else 0) - 1
-
-        elif rows == '#Totals':
-            min_row = boundaries[3] - (
-                table.totalsRowCount if table.totalsRowCount else 0) + 1
-            max_row = boundaries[3]
-
-        elif rows == '#This Row':
-            # ::TODO:: If not in a data row, return #VALUE! How to do this?
-            min_row = max_row = cell.address.row
-
-        else:
-            raise PyCelException(f"Unknown Structured Reference Rows: {rows}")
+        raise PyCelException(f'Unknown Structured Reference Rows: {rows}')
 
     if end_col is None:
-        # all columns
-        min_col_idx, max_col_idx = boundaries[0], boundaries[2]
-
+        min_col, max_col = min_col_bound, max_col_bound
     else:
-        # a specific column
-        column_idx = next((idx for idx, c in enumerate(table.tableColumns)
-                           if c.name == end_col), None)
-        if column_idx is None:
-            raise PyCelException(
-                f"Column {end_col} not found for Structured Reference: {address}")
-        max_col_idx = boundaries[0] + column_idx
+        def col_index(name):
+            if name in columns:
+                return columns.index(name)
+            return next((i for i, c in enumerate(columns)
+                         if str(c).lower() == str(name).lower()), None)
 
+        first = col_index(end_col)
+        if first is None:
+            return None
+        max_col = min_col_bound + first
         if start_col is None:
-            min_col_idx = max_col_idx
-
+            min_col = max_col
         else:
-            column_idx = next((idx for idx, c in enumerate(table.tableColumns)
-                               if c.name == start_col), None)
-            if column_idx is None:
+            last = col_index(start_col)
+            if last is None:
+                return None
+            min_col = min_col_bound + last
+            if min_col > max_col:
                 raise PyCelException(
-                    f"Column {start_col} not found for Structured Reference: {address}")
-            min_col_idx = boundaries[0] + column_idx
+                    f'Columns out of order : {table_name or "table"}'
+                    f'[{selector}]')
 
-    if min_row > max_row or min_col_idx > max_col_idx:
-        raise PyCelException(f"Columns out of order : {address}")
+    if min_row > max_row or min_col > max_col:
+        return None
 
-    return (min_col_idx, min_row, max_col_idx, max_row), sheet
+    if sheet is None:
+        sheet = getattr(table, 'sheet_name', None)
+
+    if min_row == max_row and min_col == max_col:
+        return AddressCell((min_col, min_row, min_col, min_row), sheet=sheet)
+    return AddressRange((min_col, min_row, max_col, max_row), sheet=sheet)
 
 
 def range_boundaries(address, cell=None, sheet=None):

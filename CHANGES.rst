@@ -31,11 +31,20 @@ Added
 -----
 
 * Added SWITCH() function
+* Added explicit ``table_mappings`` for structured references: a template
+  table name (e.g. ``Payroll``) can map to a physical table per worksheet
+  scope, with declared employee/team key columns for the template and
+  target tables.  Mapped ``[@Column]`` current-row references are resolved
+  by composite key rather than by row number, and the dependency graph is
+  updated when a template row's key changes.  Mappings and table layouts
+  are included in serialized compiled files.
 
 Changed
 -------
 
 * Allow continued calculations after UnknownFunction exception (thanks @igheorghita)
+* ``ExcelCompiler.set_value()`` applies a bulk assignment before resetting
+  dependants, so composite-key changes take effect atomically.
 
 Fixed
 -----

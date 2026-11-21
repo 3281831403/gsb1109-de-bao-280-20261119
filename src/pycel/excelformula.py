@@ -28,7 +28,10 @@ from pycel.excelutil import (
     ERROR_CODES,
     in_array_formula_context,
     NAME_ERROR,
+    parse_structured_selector,
     PyCelException,
+    TABLE_REF_RE,
+    table_selector_address,
     uniqueify,
 )
 from pycel.lib.function_helpers import load_functions
@@ -387,30 +390,154 @@ class RangeNode(OperandNode):
         value = value is not None and value or self.value
         if '!' in value:
             sheet = ''
+
+        excel = self.cell and self.cell.excel
+        if excel is not None and self._is_structured_reference(value):
+            table_name, table_selector = self._table_reference(value)
+            unqualified = table_name is None
+            if unqualified:
+                table_name = self._containing_table_name()
+            if table_name is None:
+                logging.getLogger('pycel').warning(
+                    f'Table Name not found: {value}')
+                return f'"{NAME_ERROR}"'
+            return self._emit_table_reference(
+                table_name, table_selector, unqualified=unqualified)
+
         try:
             addr_str = value.replace('$', '')
             address = AddressRange.create(addr_str, sheet=sheet, cell=self.cell)
-        except ValueError:
-            # check for table relative address
-            table_name = None
-            if self.cell:
-                excel = self.cell.excel
-                if excel and '[' in addr_str:
-                    table_name = excel.table_name_containing(self.cell.address)
-
-            if not table_name:
-                logging.getLogger('pycel').warning(f'Table Name not found: {addr_str}')
+        except (ValueError, PyCelException):
+            # a bare table name (e.g. SUM(Table1)) is a whole-table ref
+            table_name, table_selector = self._physical_table_reference(value)
+            if table_name is None:
+                logging.getLogger('pycel').warning(
+                    f'Table Name not found: {value}')
                 return f'"{NAME_ERROR}"'
-
-            addr_str = f'{table_name}{addr_str}'
-            address = AddressRange.create(
-                addr_str, sheet=self.cell.address.sheet, cell=self.cell)
+            return self._emit_table_reference(table_name, table_selector)
 
         if isinstance(address, AddressMultiAreaRange):
             return ', '.join(self._emit(value=str(addr)) for addr in address)
         else:
             template = '_R_("{}")' if address.is_range else '_C_("{}")'
             return template.format(address)
+
+    def _is_structured_reference(self, value):
+        """Is this value a structured table reference (not R1C1/address)?"""
+        if '!' in value:
+            return False
+        if value.startswith('['):
+            # [@Amount], [Amount], [#This Row], ...
+            return True
+        match = TABLE_REF_RE.match(value)
+        if not match:
+            return False
+        excel = self.cell and self.cell.excel
+        if excel is None:
+            return False
+        table_name = match.group('table_name').lower()
+        if hasattr(excel, 'table_names'):
+            return table_name in excel.table_names()
+        # without a table catalog, only try names that are not plain cells
+        return True
+
+    @staticmethod
+    def _table_reference(value):
+        """Split a structured reference into (table name, selector)
+
+        An unqualified reference such as ``[@Amount]`` belongs to the table
+        physically containing the formula cell, matching Excel semantics.
+        """
+        value = value.replace('$', '')
+        match = TABLE_REF_RE.match(value)
+        if match:
+            return match.group('table_name'), match.group('table_selector')
+
+        if value.startswith('[') and value.endswith(']'):
+            return None, value[1:-1]
+        return None, None
+
+    def _physical_table_reference(self, value):
+        """Resolve a bare table name such as ``Table1`` to (name, '')
+
+        Excel allows ``SUM(Table1)`` for a whole table.  Only identifiers
+        that name an actual workbook table are treated as table references.
+        """
+        excel = self.cell and self.cell.excel
+        if excel is None or not value:
+            return None, None
+
+        if TABLE_REF_RE.match(value):
+            return None, None
+
+        if not hasattr(excel, 'table_names'):
+            return None, None
+        if value.lower() not in excel.table_names():
+            return None, None
+        return value, ''
+
+    def _containing_table_name(self):
+        excel = self.cell and self.cell.excel
+        if excel is None:
+            return None
+        return excel.table_name_containing(self.cell.address)
+
+    def _emit_table_reference(self, table_name, table_selector,
+                              unqualified=False):
+        cell = self.cell
+        excel = cell and cell.excel
+        if excel is None:
+            logging.getLogger('pycel').warning(
+                f'Table Name not found: {table_name}[{table_selector}]')
+            return f'"{NAME_ERROR}"'
+
+        mapping = (excel.table_mapping(table_name, cell.sheet)
+                   if hasattr(excel, 'table_mapping') else None)
+
+        rows, _start, _end = parse_structured_selector(
+            table_selector, f'{table_name}[{table_selector}]')
+
+        if mapping is not None and not unqualified:
+            # mapped aliases resolve against the physical target table
+            ref = (table_name, table_selector, rows == '#This Row')
+            owner = self.cell.formula if self.cell is not None else None
+            references = getattr(owner, 'table_references', None)
+            if references is not None and ref not in references:
+                references.append(ref)
+            return (f'_T_("{table_name}", "{table_selector}", '
+                    f'{str(rows == "#This Row")})')
+
+        if unqualified:
+            # an unqualified reference is always the physical template table,
+            # even when its name is also a mapped alias
+            try:
+                table, table_sheet = excel.table(
+                    table_name, use_mapping=False)
+            except TypeError:
+                table, table_sheet = excel.table(table_name)
+            if table is not None:
+                address = table_selector_address(
+                    table, table_selector,
+                    sheet=table_sheet or cell.address.sheet, cell=cell,
+                    table_name=table_name)
+                if address is None:
+                    return f'"{NAME_ERROR}"'
+                template = '_R_("{}")' if address.is_range else '_C_("{}")'
+                return template.format(address)
+
+        try:
+            address = AddressRange.create(
+                f'{table_name}[{table_selector}]',
+                sheet=cell.address.sheet, cell=cell)
+        except (ValueError, PyCelException, TypeError, AttributeError) as exc:
+            logging.getLogger('pycel').warning(
+                f'Table reference failed: {table_name}[{table_selector}]: {exc}')
+            return f'"{NAME_ERROR}"'
+
+        if isinstance(address, AddressMultiAreaRange):
+            return ', '.join(self._emit(value=str(addr)) for addr in address)
+        template = '_R_("{}")' if address.is_range else '_C_("{}")'
+        return template.format(address)
 
 
 class FunctionNode(ASTNode):
@@ -594,6 +721,7 @@ class ExcelFormula:
         self._marshalled_python = None
         self.compiled_lambda = None
         self.msg = None
+        self.table_references = []
 
     def __str__(self):
         return self.base_formula or self.python_code
@@ -864,7 +992,7 @@ class ExcelFormula:
 
     @classmethod
     def build_eval_context(cls, evaluate, evaluate_range,
-                           logger=None, plugins=None):
+                           logger=None, plugins=None, table_evaluator=None):
         """eval with namespace management.  Will auto import needed functions
 
         Used like:
@@ -937,6 +1065,13 @@ class ExcelFormula:
             name_space['_R_'] = evaluate_range
             name_space['_REF_'] = AddressRange.create
             name_space['pi'] = math.pi
+
+            if table_evaluator is not None:
+                def _T_(table_name, table_selector, this_row):
+                    return table_evaluator(
+                        excel_formula.cell, table_name, table_selector,
+                        bool(this_row))
+                name_space['_T_'] = _T_
 
             # function to fixup the operands
             name_space['excel_operator_operand_fixup'] = \
