@@ -5,8 +5,14 @@ import logging
 import pytest
 
 from sqlfluff.core import FluffConfig, Linter
-from sqlfluff.core.errors import SQLBaseError, SQLParseError
+from sqlfluff.core.errors import (
+    SQLBaseError,
+    SQLParseError,
+    SQLTemplaterError,
+    SQLUnusedNoQaWarning,
+)
 from sqlfluff.core.rules.noqa import IgnoreMask, NoQaDirective
+from sqlfluff.core.templaters.jinja import JinjaTemplater
 
 # noqa tests require a rule_set, therefore we construct dummy rule set for glob matching.
 dummy_rule_map = Linter().get_rulepack().reference_map
@@ -246,6 +252,69 @@ def test_from_source_with_dialect_no_inline_comment_matcher():
     assert violations == []
     assert ignore_mask.ignore_masked_violations([DummyLintError(1)]) == [
         DummyLintError(1)
+    ]
+
+
+def test_from_source_with_dialect_ignores_directives_inside_literals():
+    """The tree-less scanner only treats real comments as noqa directives.
+
+    Directive-looking text inside a dollar-quoted or single-quoted literal is
+    string content, not a comment, so it must not produce a directive (and
+    therefore cannot suppress a real ``TMP``/``PRS`` error or raise an unused
+    warning). This mirrors the tree path, where such text is never a comment
+    segment.
+    """
+    dialect = FluffConfig(overrides={"dialect": "postgres"}).get("dialect_obj")
+    source = (
+        "SELECT $tag$\n"
+        "-- noqa: disable=all\n"
+        "$tag$;\n"
+        "SELECT 'a -- noqa: LT01' FROM t;\n"
+        "SELECT 1+2 -- noqa: LT01\n"
+        "-- noqa: disable=L001\n"
+        "SELECT 7 -- noqa missing colon\n"
+    )
+    ignore_mask, violations = IgnoreMask.from_source_with_dialect(
+        source, dialect, dummy_rule_map
+    )
+
+    # A malformed directive in a genuine comment is still reported, while the
+    # literal look-alikes are simply ignored.
+    assert len(violations) == 1
+    assert isinstance(violations[0], SQLParseError)
+    assert violations[0].line_no == 7
+    # Only the two genuine, well-formed comments on lines 5 and 6 are
+    # directives. The dollar-quoted (line 2) and single-quoted (line 4)
+    # look-alikes are gone.
+    assert [
+        (directive.line_no, directive.action, directive.rules)
+        for directive in ignore_mask._ignore_list
+    ] == [
+        (5, None, ("LT01",)),
+        (6, "disable", ("LT01",)),
+    ]
+
+
+def test_dedupe_directives_collapses_loop_rendered_comment():
+    """A comment rendered once per template loop is only counted once."""
+    directives = [
+        IgnoreMask._parse_noqa(
+            comment="noqa: LT01", line_no=2, line_pos=27, reference_map=dummy_rule_map
+        ),
+        IgnoreMask._parse_noqa(
+            comment="noqa: LT01", line_no=2, line_pos=27, reference_map=dummy_rule_map
+        ),
+        IgnoreMask._parse_noqa(
+            comment="noqa: disable=L001",
+            line_no=16,
+            line_pos=1,
+            reference_map=dummy_rule_map,
+        ),
+    ]
+    deduped = IgnoreMask._dedupe_directives(directives)
+    assert [(d.line_no, d.raw_str) for d in deduped] == [
+        (2, "noqa: LT01"),
+        (16, "noqa: disable=L001"),
     ]
 
 
@@ -757,3 +826,188 @@ SELECT a+b FROM t
     result_lt01 = lntr_disable_noqa_except_lt01.lint_string(sql)
     violations_lt01 = result_lt01.get_violations()
     assert [v.rule_code() for v in violations_lt01] == ["CP01", "CP01"]
+
+
+# A partial PostgreSQL/Jinja template (it need not render a full model).
+# - A standalone loop renders the same real source comment once per iteration.
+# - The first quote_mode branch opens a tagged dollar quote, so the shared
+#   `-- noqa: disable=all` line is string content in quoted mode but a real
+#   comment in plain mode.
+# - A second quote_mode branch closes the dollar quote; both branches land on
+#   the same semicolon.
+# - A normal string holds a fake directive; the section after the semicolon
+#   holds provable line-level / disable / enable directives using both a rule
+#   code (LT01) and its alias (L001).
+_JINJA_NOQA_TEMPLATE = """\
+{%- set quote_mode = quote_mode_var -%}
+{%- for n in loop_items %}-- noqa: LT01
+{% endfor -%}
+{%- if quote_mode == 'quoted' %}SELECT $tag$
+dollar quoted body
+{% else %}select 1 + 2
+{% endif -%}
+-- noqa: disable=all
+{%- if quote_mode == 'quoted' %}
+$tag$
+{% endif %}
+;
+select 'a -- noqa: L001' from t;
+SELECT 1+2 -- noqa: LT01
+;
+-- noqa: disable=L001
+SELECT 3+4;
+-- noqa: enable=L001
+SELECT 5+6;
+"""
+
+# Appended to force a fatal Jinja error, so no parse tree is built and the
+# tree-less source-only entry point is used.
+_JINJA_SYNTAX_ERROR = "{% if %}\n"
+
+
+def _make_jinja_noqa_linter() -> tuple[Linter, FluffConfig]:
+    config = FluffConfig(
+        overrides={
+            "dialect": "postgres",
+            "templater": "jinja",
+            "rules": "LT01,CP01",
+            "warn_unused_ignores": True,
+        }
+    )
+    return Linter(config=config), config
+
+
+def _set_jinja_context(
+    linter: Linter, config: FluffConfig, quote_mode: str, loop_items: list[str]
+) -> None:
+    templater = JinjaTemplater(
+        override_context={
+            "quote_mode_var": quote_mode,
+            "loop_items": loop_items,
+        }
+    )
+    linter.templater = templater
+    config._configs["core"]["templater_obj"] = templater
+
+
+def _unused_noqa_lines(result) -> set[int]:
+    return {
+        warning.line_no
+        for warning in result.get_violations(
+            types=SQLUnusedNoQaWarning,
+            filter_warning=False,
+            warn_unused_ignores=True,
+        )
+    }
+
+
+@pytest.mark.parametrize("quote_mode", ["quoted", "plain"])
+@pytest.mark.parametrize("loop_items", [["a", "b"], ["b", "a"]], ids=["ab", "ba"])
+def test_jinja_noqa_tree_path(quote_mode, loop_items):
+    """The parsed-tree entry only honours the shared line when it is a comment."""
+    linter, config = _make_jinja_noqa_linter()
+    _set_jinja_context(linter, config, quote_mode, loop_items)
+    result = linter.lint_string(_JINJA_NOQA_TEMPLATE, fname="jinja_noqa.sql")
+
+    assert result.tree is not None
+    violations = {(v.line_no, v.rule_code()) for v in result.get_violations()}
+    mask_lines = {d.line_no for d in result.ignore_mask._ignore_list}
+
+    if quote_mode == "quoted":
+        # The shared line is dollar-quote content: it is not a directive, so
+        # CP01 on line 13 and the LT01 re-enabled on line 18 both surface.
+        assert violations == {(13, "CP01"), (19, "LT01")}
+        assert mask_lines == {2, 14, 16, 18}
+    else:
+        # The shared line is a real comment: disable=all suppresses everything
+        # except the LT01 that the line-18 enable reactivates.
+        assert violations == {(19, "LT01")}
+        assert mask_lines == {2, 8, 14, 16, 18}
+
+    # The loop renders the same source comment twice, but it is counted once.
+    assert sum(1 for d in result.ignore_mask._ignore_list if d.line_no == 2) == 1
+    # That comment never matches a violation on its own line, so it is unused.
+    assert _unused_noqa_lines(result) == {2}
+
+
+@pytest.mark.parametrize("quote_mode", ["quoted", "plain"])
+@pytest.mark.parametrize("loop_items", [["a", "b"], ["b", "a"]], ids=["ab", "ba"])
+def test_jinja_noqa_tree_less_path(quote_mode, loop_items):
+    """The tree-less entry only uses provable comments and keeps the TMP error."""
+    linter, config = _make_jinja_noqa_linter()
+    _set_jinja_context(linter, config, quote_mode, loop_items)
+    source = _JINJA_NOQA_TEMPLATE + "\n" + _JINJA_SYNTAX_ERROR
+    result = linter.lint_string(source, fname="jinja_noqa_broken.sql")
+
+    assert result.tree is None
+    # The real fatal templating error must not be hidden by the shared line,
+    # whose comment status cannot be proven from source alone.
+    tmp_errors = result.get_violations(types=SQLTemplaterError, filter_warning=False)
+    assert [error.line_no for error in tmp_errors] == [21]
+
+    # Only provable comments are directives. The shared line (8) and the
+    # in-string fake (13) are absent in both quote modes.
+    assert {d.line_no for d in result.ignore_mask._ignore_list} == {2, 14, 16, 18}
+    # No lint rules run without a tree, so every provable directive is unused;
+    # the unprovable shared line produces no "unused noqa" warning either.
+    assert _unused_noqa_lines(result) == {2, 14, 16, 18}
+
+
+@pytest.mark.parametrize("quote_mode", ["quoted", "plain"])
+def test_jinja_noqa_removing_enable_tree_path(quote_mode):
+    """Removing the real enable only changes the diagnostics that follow it."""
+    linter, config = _make_jinja_noqa_linter()
+    _set_jinja_context(linter, config, quote_mode, ["a", "b"])
+    full = linter.lint_string(_JINJA_NOQA_TEMPLATE, fname="jinja_noqa.sql")
+
+    without_enable = _JINJA_NOQA_TEMPLATE.replace("-- noqa: enable=L001\n", "")
+    linter2, config2 = _make_jinja_noqa_linter()
+    _set_jinja_context(linter2, config2, quote_mode, ["a", "b"])
+    removed = linter2.lint_string(without_enable, fname="jinja_noqa.sql")
+
+    full_violations = {(v.line_no, v.rule_code()) for v in full.get_violations()}
+    removed_violations = {(v.line_no, v.rule_code()) for v in removed.get_violations()}
+
+    # Everything before the enable (including CP01 at line 13, where present)
+    # is unchanged; only the line-19 LT01 that the enable reactivated is lost.
+    assert full_violations - removed_violations == {(19, "LT01")}
+    assert removed_violations.issubset(full_violations)
+    # The removed enable no longer appears in the mask; the rest stay.
+    assert {d.line_no for d in removed.ignore_mask._ignore_list} == (
+        {d.line_no for d in full.ignore_mask._ignore_list} - {18}
+    )
+
+
+@pytest.mark.parametrize("quote_mode", ["quoted", "plain"])
+def test_jinja_noqa_removing_enable_tree_less_path(quote_mode):
+    """On the tree-less path, removing the enable drops only that directive."""
+    source = _JINJA_NOQA_TEMPLATE + "\n" + _JINJA_SYNTAX_ERROR
+    linter, config = _make_jinja_noqa_linter()
+    _set_jinja_context(linter, config, quote_mode, ["a", "b"])
+    full = linter.lint_string(source, fname="jinja_noqa_broken.sql")
+
+    without_enable = (
+        _JINJA_NOQA_TEMPLATE.replace("-- noqa: enable=L001\n", "")
+        + "\n"
+        + _JINJA_SYNTAX_ERROR
+    )
+    linter2, config2 = _make_jinja_noqa_linter()
+    _set_jinja_context(linter2, config2, quote_mode, ["a", "b"])
+    removed = linter2.lint_string(without_enable, fname="jinja_noqa_broken.sql")
+
+    # The fatal TMP error is still surfaced (its line shifts up by one).
+    assert [
+        error.line_no
+        for error in full.get_violations(types=SQLTemplaterError, filter_warning=False)
+    ] == [21]
+    assert [
+        error.line_no
+        for error in removed.get_violations(
+            types=SQLTemplaterError, filter_warning=False
+        )
+    ] == [20]
+    # Only the enable directive and its unused warning disappear.
+    assert {d.line_no for d in full.ignore_mask._ignore_list} == {2, 14, 16, 18}
+    assert {d.line_no for d in removed.ignore_mask._ignore_list} == {2, 14, 16}
+    assert _unused_noqa_lines(full) == {2, 14, 16, 18}
+    assert _unused_noqa_lines(removed) == {2, 14, 16}

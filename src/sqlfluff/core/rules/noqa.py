@@ -5,8 +5,9 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Optional, Union, cast
 
+from sqlfluff.core.config import FluffConfig
 from sqlfluff.core.errors import SQLBaseError, SQLParseError, SQLUnusedNoQaWarning
-from sqlfluff.core.parser import BaseSegment, RawSegment, RegexLexer
+from sqlfluff.core.parser import BaseSegment, Lexer, RawSegment
 
 # Instantiate the linter logger
 linter_logger: logging.Logger = logging.getLogger("sqlfluff.linter")
@@ -185,37 +186,40 @@ class IgnoreMask:
                     violations.append(ignore_entry)
                 elif ignore_entry:
                     ignore_buff.append(ignore_entry)
+        ignore_buff = cls._dedupe_directives(ignore_buff)
         if ignore_buff:
             linter_logger.info("Parsed noqa directives from file: %r", ignore_buff)
         return cls(ignore_buff), violations
 
-    @classmethod
-    def from_source(
-        cls,
-        source: str,
-        inline_comment_regex: RegexLexer,
-        reference_map: dict[str, set[str]],
-    ) -> tuple["IgnoreMask", list[SQLBaseError]]:
-        """Look for inline ignore comments and return NoQaDirectives.
+    @staticmethod
+    def _dedupe_directives(
+        ignore_buff: list[NoQaDirective],
+    ) -> list[NoQaDirective]:
+        """Drop duplicate directives pointing at the same source comment.
 
-        Very similar to .from_tree(), but can be run on raw source
-        (i.e. does not require the code to have parsed successfully).
+        A templating loop can render the same source comment once per
+        iteration, so the tree (or a raw-source scan) may contain identical
+        directives at the same source position. The comment only exists once
+        in the source, so the directive is only counted once. This also keeps
+        the tree and tree-less entry points consistent, since the latter
+        already sees the unrendered source comment a single time.
         """
-        ignore_buff: list[NoQaDirective] = []
-        violations: list[SQLBaseError] = []
-        for idx, line in enumerate(source.split("\n")):
-            match = inline_comment_regex.search(line) if line else None
-            if match:
-                ignore_entry = cls._parse_noqa(
-                    line[match[0] : match[1]], idx + 1, match[0], reference_map
-                )
-                if isinstance(ignore_entry, SQLParseError):
-                    violations.append(ignore_entry)  # pragma: no cover
-                elif ignore_entry:
-                    ignore_buff.append(ignore_entry)
-        if ignore_buff:
-            linter_logger.info("Parsed noqa directives from file: %r", ignore_buff)
-        return cls(ignore_buff), violations
+        seen: set[tuple[int, int, Optional[str], Optional[tuple[str, ...]], str]] = (
+            set()
+        )
+        deduped: list[NoQaDirective] = []
+        for directive in ignore_buff:
+            key = (
+                directive.line_no,
+                directive.line_pos,
+                directive.action,
+                directive.rules,
+                directive.raw_str,
+            )
+            if key not in seen:
+                seen.add(key)
+                deduped.append(directive)
+        return deduped
 
     @classmethod
     def from_source_with_dialect(
@@ -224,23 +228,48 @@ class IgnoreMask:
         dialect: Any,
         reference_map: dict[str, set[str]],
     ) -> tuple["IgnoreMask", list[SQLBaseError]]:
-        """Parse noqa directives from raw source using a dialect's comment matcher.
+        """Parse noqa directives from raw source using a dialect's lexer.
 
-        If a dialect does not define an ``inline_comment`` lexer matcher, return an
-        empty ignore mask and no new violations so callers can continue without
-        raising an unhelpful ``IndexError``.
+        Unlike :meth:`from_tree`, this does not require a parse tree, so it can
+        still find directives after a fatal templating (or parsing) failure.
+
+        The source is tokenised with the dialect lexer rather than scanned line
+        by line. That means only genuine comment segments are inspected: text
+        which merely looks like a directive but lives inside a quoted or
+        dollar-quoted literal is ignored, just as it is on the tree path.
+        Directives whose comment status cannot be proven this way therefore
+        neither suppress violations (such as a real ``TMP`` error) nor generate
+        an "unused noqa" warning.
+
+        If the dialect does not define an ``inline_comment`` lexer matcher,
+        return an empty ignore mask and no new violations so callers can
+        continue without raising an unhelpful ``IndexError``.
         """
-        inline_comment_regex = next(
-            (
-                cast(RegexLexer, matcher)
-                for matcher in dialect.lexer_matchers
-                if matcher.name == "inline_comment"
-            ),
-            None,
+        has_inline_comment_matcher = any(
+            matcher.name == "inline_comment" for matcher in dialect.lexer_matchers
         )
-        if inline_comment_regex is None:
+        if not has_inline_comment_matcher:
             return cls([]), []
-        return cls.from_source(source, inline_comment_regex, reference_map)
+
+        ignore_buff: list[NoQaDirective] = []
+        violations: list[SQLBaseError] = []
+        config = FluffConfig(overrides={"dialect": dialect.name})
+        lexer = Lexer(config=config)
+        segments, _ = lexer.lex(source)
+        for comment in segments:
+            if not comment.is_type("inline_comment", "block_comment"):
+                continue
+            ignore_entry = cls._extract_ignore_from_comment(
+                cast(RawSegment, comment), reference_map
+            )
+            if isinstance(ignore_entry, SQLParseError):
+                violations.append(ignore_entry)
+            elif ignore_entry:
+                ignore_buff.append(ignore_entry)
+        ignore_buff = cls._dedupe_directives(ignore_buff)
+        if ignore_buff:
+            linter_logger.info("Parsed noqa directives from file: %r", ignore_buff)
+        return cls(ignore_buff), violations
 
     # ### Application methods.
 
