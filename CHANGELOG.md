@@ -7,6 +7,10 @@ https://github.com/coleifer/peewee/releases
 
 ## master
 
+* Add `atomic=True` to `DataSet.thaw()`, which imports a file all-or-nothing.
+  Inside a caller's transaction a savepoint is used, so a failed row leaves no
+  rows or new columns behind and does not affect the caller's work. Conversion
+  errors also report the offending row, CSV line and column.
 * Clear `after_commit` callbacks registered on a savepoint if that savepoint is
   then rolled-back.
 * Re-create triggers during sqlite migrator table rebuilds.

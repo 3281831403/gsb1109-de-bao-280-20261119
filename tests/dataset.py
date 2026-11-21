@@ -4,6 +4,8 @@ import json
 import operator
 import os
 import tempfile
+from decimal import Decimal
+from decimal import InvalidOperation
 from io import StringIO
 
 from peewee import *
@@ -735,6 +737,136 @@ class TestDataSet(ModelTestCase):
             {'id': 1, 'name': 'charlie', 'color': None},
             {'id': 2, 'name': 'huey', 'color': 'white'},
         ])
+
+    def _make_account_table(self):
+        db = self.dataset._database
+        db.execute_sql(
+            'CREATE TABLE account (id INTEGER PRIMARY KEY, name TEXT, '
+            'amount DECIMAL(10, 2), note TEXT)')
+        db.execute_sql(
+            'CREATE TABLE reconciliation (id INTEGER PRIMARY KEY, memo TEXT)')
+        self.dataset.update_cache()
+        account = self.dataset['account']
+        account.insert(id=1, name='old', amount=Decimal('1.5'), note='keep')
+        return account, self.dataset['reconciliation']
+
+    def _csv_file(self, rows, header=('id', 'name', 'amount', 'note',
+                                      'category')):
+        buf = StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(header)
+        writer.writerows(rows)
+        buf.seek(0)
+        return buf
+
+    def test_import_atomic_rolls_back_rows_and_columns(self):
+        account, reconciliation = self._make_account_table()
+        broken = self._csv_file([
+            ('2', 'new', '5.25', 'ok', 'first'),
+            ('3', 'bad', 'not-a-number', 'oops', 'first')])
+
+        with self.dataset.transaction() as txn:
+            reconciliation.insert(memo='before')
+            with self.assertRaises(InvalidOperation) as exc_ctx:
+                self.dataset.thaw('account', 'csv', file_obj=broken,
+                                  atomic=True)
+
+            # The failure points at the offending source row and column.
+            exc = exc_ctx.exception
+            self.assertEqual((exc.row_number, exc.line_number, exc.column),
+                             (2, 3, 'amount'))
+
+            # No half-imported rows or columns.
+            self.assertEqual(account.columns, ['id', 'name', 'amount', 'note'])
+            self.assertEqual(list(account.all()), [{
+                'id': 1,
+                'name': 'old',
+                'amount': Decimal('1.5'),
+                'note': 'keep'}])
+
+            # The caller's independent update is still usable.
+            self.assertEqual(list(reconciliation.all()),
+                             [{'id': 1, 'memo': 'before'}])
+
+            # Now import the corrected file using the same instances.
+            fixed = self._csv_file([
+                ('2', 'new', '5.25', 'ok', 'first'),
+                ('3', 'fixed', '7.75', 'good', 'second')])
+            self.assertEqual(
+                self.dataset.thaw('account', 'csv', file_obj=fixed,
+                                  atomic=True), 2)
+            self.assertEqual(account.columns,
+                             ['id', 'name', 'amount', 'note', 'category'])
+            self.assertEqual(
+                sorted(account.all(), key=operator.itemgetter('id')), [
+                    {'id': 1, 'name': 'old', 'amount': Decimal('1.5'),
+                     'note': 'keep', 'category': None},
+                    {'id': 2, 'name': 'new', 'amount': Decimal('5.25'),
+                     'note': 'ok', 'category': 'first'},
+                    {'id': 3, 'name': 'fixed', 'amount': Decimal('7.75'),
+                     'note': 'good', 'category': 'second'}])
+
+            txn.rollback()
+
+        # The caller's rollback removes the imported column from the table and
+        # from the cached model, even when the original Table is reused.
+        self.assertEqual(account.columns, ['id', 'name', 'amount', 'note'])
+        self.assertEqual(list(account.all()), [{
+            'id': 1,
+            'name': 'old',
+            'amount': Decimal('1.5'),
+            'note': 'keep'}])
+        self.assertEqual(list(reconciliation.all()), [])
+
+        # And the table object remains usable afterwards.
+        account.insert(id=2, name='later', amount=Decimal('2'))
+        self.assertEqual(len(account), 2)
+
+    def test_import_atomic_outside_transaction(self):
+        account, _ = self._make_account_table()
+        broken = self._csv_file([('2', 'new', 'nope', 'oops', 'first')])
+        self.assertRaises(InvalidOperation, self.dataset.thaw,
+                          'account', 'csv', file_obj=broken, atomic=True)
+        self.assertEqual(account.columns, ['id', 'name', 'amount', 'note'])
+        self.assertEqual(list(account.all()), [{
+            'id': 1,
+            'name': 'old',
+            'amount': Decimal('1.5'),
+            'note': 'keep'}])
+
+    def test_import_atomic_strict_and_headerless(self):
+        account, _ = self._make_account_table()
+
+        # strict=True keeps skipping unknown columns, but new rows are still
+        # rolled-back together if a known column later fails.
+        broken = self._csv_file([
+            ('2', 'new', '3', 'ok', 'first'),
+            ('3', 'bad', 'oops', 'no', 'second')])
+        self.assertRaises(InvalidOperation, self.dataset.thaw,
+                          'account', 'csv', file_obj=broken, atomic=True,
+                          strict=True)
+        self.assertEqual(account.columns, ['id', 'name', 'amount', 'note'])
+        self.assertEqual(len(account), 1)
+
+        # Headerless CSV (positional columns) still reports the logical row.
+        buf = StringIO('2,new,4,ok\n3,bad,oops,no\n')
+        with self.assertRaises(InvalidOperation) as exc_ctx:
+            self.dataset.thaw('account', 'csv', file_obj=buf, atomic=True,
+                              header=False)
+        self.assertEqual(exc_ctx.exception.row_number, 2)
+        self.assertEqual(len(account), 1)
+
+    def test_import_without_atomic_keeps_legacy_behavior(self):
+        account, _ = self._make_account_table()
+        broken = self._csv_file([
+            ('2', 'new', '3', 'ok', 'first'),
+            ('3', 'bad', 'oops', 'no', 'second')])
+        self.assertRaises(InvalidOperation, self.dataset.thaw,
+                          'account', 'csv', file_obj=broken)
+        # Legacy mode leaves the successfully-imported row and new column.
+        self.assertIn('category', account.columns)
+        rows = list(account.all())
+        self.assertEqual([row['id'] for row in rows], [1, 2])
 
     def test_creating_tables(self):
         new_table = self.dataset['new_table']

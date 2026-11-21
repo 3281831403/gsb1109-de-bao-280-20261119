@@ -16,6 +16,99 @@ from playhouse.migrate import SchemaMigrator
 from playhouse.reflection import Introspector
 
 
+class DataImportError(ValueError):
+    """Raised when an imported row cannot be stored.
+
+    The exception carries the source location so callers can point at the
+    offending record: ``row_number`` is the 1-based logical row (header and
+    blank lines excluded), ``line_number`` is the physical line in a CSV file
+    (``None`` for JSON), and ``column`` names the field that failed.
+
+    Conversion errors raised by a field (e.g. ``decimal.InvalidOperation``)
+    keep their original type; the same attributes are attached to them.
+    """
+    def __init__(self, message, table=None, format=None, row_number=None,
+                 line_number=None, column=None, value=None, cause=None):
+        super(DataImportError, self).__init__(message)
+        self.table = table
+        self.format = format
+        self.row_number = self.row = self.row_num = row_number
+        self.line_number = self.line = self.lineno = line_number
+        self.column = self.column_name = self.field = column
+        self.value = value
+        self.cause = cause
+
+    def location(self):
+        if self.row_number is None:
+            return None
+        location = 'row %s' % self.row_number
+        if self.line_number is not None:
+            location += ' (line %s)' % self.line_number
+        if self.column is not None:
+            location += ', column %r' % self.column
+        return location
+
+    def __str__(self):
+        message = super(DataImportError, self).__str__()
+        location = self.location()
+        if location and location not in message:
+            return '%s (%s)' % (message, location)
+        return message
+
+
+def _locate_error(exc, table, format, row_number, line_number=None,
+                  column=None, value=None):
+    """Return an error with import-source coordinates attached.
+
+    Conversion errors (e.g. ``decimal.InvalidOperation``) keep their original
+    type; the coordinates are added as attributes and to the message.
+    """
+    if isinstance(exc, DataImportError):
+        if exc.table is None:
+            exc.table = table
+        if exc.format is None:
+            exc.format = format
+        if exc.row_number is None:
+            exc.row_number = exc.row = exc.row_num = row_number
+        if exc.line_number is None:
+            exc.line_number = exc.line = exc.lineno = line_number
+        if exc.column is None:
+            exc.column = exc.column_name = exc.field = column
+        return exc
+
+    try:
+        exc.table = table
+        exc.format = format
+        exc.row_number = exc.row = exc.row_num = row_number
+        exc.line_number = exc.line = exc.lineno = line_number
+        exc.column = exc.column_name = exc.field = column
+        exc.value = value
+    except Exception:
+        pass
+
+    if row_number is not None and not getattr(exc, '_dataset_location', None):
+        location = 'row %s' % row_number
+        if line_number is not None:
+            location += ' (line %s)' % line_number
+        if column is not None:
+            location += ', column %r' % column
+        try:
+            exc._dataset_location = location
+        except Exception:
+            pass
+        # Include the location in the message for exceptions whose visible
+        # string comes from a single positional argument.
+        try:
+            if len(exc.args) == 1:
+                exc.args = ('%s (%s)' % (exc.args[0], location),)
+        except Exception:
+            pass
+        if hasattr(exc, 'add_note'):
+            exc.add_note('Error importing %s from %s at %s.' % (
+                table, format, location))
+    return exc
+
+
 class DataSet(object):
     def __init__(self, url, include_views=False, **kwargs):
         if isinstance(url, Database):
@@ -48,6 +141,10 @@ class DataSet(object):
         self._base_model = BaseModel
         self._export_formats = self.get_export_formats()
         self._import_formats = self.get_import_formats()
+        # Table name -> (enclosing transaction, pre-import model). Used to
+        # reconcile the cached model if a caller's transaction is rolled-back
+        # after an atomic import added columns inside it.
+        self._pending_checks = {}
 
     def __repr__(self):
         return '<DataSet: %s>' % self._database_path
@@ -67,7 +164,43 @@ class DataSet(object):
     def __getitem__(self, table):
         if table not in self._models and table in self.tables:
             self.update_cache(table)
+        self._resolve_pending(table)
         return Table(self, table, self._models.get(table))
+
+    def _resolve_pending(self, table):
+        pending = self._pending_checks.get(table)
+        if pending is None:
+            return
+
+        transactions, fallback = pending
+        active = self._database._state.transactions
+        if all(txn in active for txn in transactions):
+            return  # Every enclosing transaction is still active.
+
+        del self._pending_checks[table]
+        model = self._models.get(table)
+        if table not in self.tables:
+            # The enclosing transaction rolled the table itself away.
+            self._models.pop(table, None)
+            return
+
+        try:
+            db_columns = set(column.name
+                             for column in self._database.get_columns(table))
+        except Exception:
+            self._refresh_table_cache(table, fallback)
+            return
+
+        if model is not None:
+            model_columns = set(field.column_name
+                                for field in model._meta.sorted_fields)
+        else:
+            model_columns = set()
+
+        if model_columns != db_columns:
+            # An enclosing transaction may have committed (columns present),
+            # or rolled-back (columns gone). Re-introspect to match the table.
+            self._refresh_table_cache(table, fallback)
 
     @property
     def tables(self):
@@ -167,23 +300,74 @@ class DataSet(object):
         if filename:
             file_obj.close()
 
-    def thaw(self, table, format='csv', filename=None, file_obj=None,
-             strict=False, encoding='utf8', iso8601_datetimes=False,
-             base64_bytes=False, **kwargs):
-        self._check_arguments(filename, file_obj, format, self._import_formats)
-        if filename:
-            file_obj = open(filename, 'r', encoding=encoding)
+    def _refresh_table_cache(self, table, fallback=None):
+        try:
+            if table not in self.tables:
+                self._models.pop(table, None)
+                return
+            if fallback is not None:
+                # Seed update_cache() with the pre-import model so its
+                # dependent tables are re-introspected too.
+                self._models[table] = fallback
+            self.update_cache(table)
+        except Exception:
+            # Introspection may be unavailable. Keep (or restore) the model
+            # from before the import rather than leaving one that describes
+            # columns the table does not have.
+            if fallback is not None:
+                self._models[table] = fallback
+            else:
+                self._models.pop(table, None)
 
+    def _thaw_importer(self, table, format, strict, iso8601_datetimes,
+                       base64_bytes, atomic=False):
         importer = self._import_formats[format](
             self[table],
             strict=strict,
             iso8601_datetimes=iso8601_datetimes,
             base64_bytes=base64_bytes)
+        importer.atomic = atomic
+        return importer
 
-        count = importer.load(file_obj, **kwargs)
-
+    def thaw(self, table, format='csv', filename=None, file_obj=None,
+             strict=False, encoding='utf8', iso8601_datetimes=False,
+             base64_bytes=False, atomic=False, **kwargs):
+        self._check_arguments(filename, file_obj, format, self._import_formats)
         if filename:
-            file_obj.close()
+            file_obj = open(filename, 'r', encoding=encoding)
+
+        args = (table, format, strict, iso8601_datetimes, base64_bytes)
+        try:
+            if atomic:
+                # If the caller already has a transaction, atomic() creates a
+                # savepoint, so a failed import is undone without committing or
+                # rolling-back the caller's work. Any table/column creation is
+                # inside the same savepoint.
+                fallback = self._models.get(table)
+                newly_created = table not in self.tables
+                enclosing = list(self._database._state.transactions)
+                try:
+                    with self._database.atomic():
+                        importer = self._thaw_importer(*args, atomic=True)
+                        count = importer.load(file_obj, **kwargs)
+                except Exception:
+                    if not newly_created:
+                        self._refresh_table_cache(table, fallback)
+                    else:
+                        self._models.pop(table, None)
+                    raise
+
+                if enclosing:
+                    # The import's DDL is only durable once the caller's
+                    # transaction commits. Remember the pre-import model so
+                    # a later caller rollback can be reconciled on next use.
+                    self._pending_checks[table] = (enclosing, fallback)
+            else:
+                importer = self._thaw_importer(*args)
+                count = importer.load(file_obj, **kwargs)
+        finally:
+            if filename:
+                file_obj.close()
 
         return count
 
@@ -199,8 +383,9 @@ class Table(object):
 
     @property
     def model_class(self):
+        if self.dataset._pending_checks:
+            self.dataset._resolve_pending(self.name)
         return self.dataset._models[self.name]
-
     def __repr__(self):
         return '<Table: %s>' % self.name
 
@@ -307,6 +492,7 @@ class Table(object):
             conjunction).execute()
 
     def _query(self, **query):
+        self.dataset._resolve_pending(self.name)
         return self._apply_where(self.model_class.select(), query)
 
     def find(self, **query):
@@ -387,6 +573,9 @@ class TSVExporter(CSVExporter):
 
 
 class Importer(object):
+    format = None
+    atomic = False
+
     def __init__(self, table, strict=False, iso8601_datetimes=False,
                  base64_bytes=False):
         self.table = table
@@ -397,6 +586,12 @@ class Importer(object):
         model = self.table.model_class
         self.columns = dict(model._meta.columns)
         self.columns.update(model._meta.fields)
+
+    def _annotate(self, exc, row_number, line_number=None, column=None,
+                  value=None):
+        return _locate_error(
+            exc, self.table.name, self.format, row_number, line_number,
+            column, value)
 
     def _import_value(self, field, value):
         if value is None:
@@ -410,43 +605,67 @@ class Importer(object):
                 value = base64.urlsafe_b64decode(value.encode('utf8'))
             else:
                 value = bytes.fromhex(value)
-        return field.python_value(value)
+        converted = field.python_value(value)
+
+        # IntegerField/FloatField.python_value() deliberately falls back to
+        # the original string on conversion failure. Atomic imports treat
+        # that as a failed row, not a value to store in a numeric column.
+        if (self.atomic and isinstance(converted, str) and
+                isinstance(value, str) and
+                isinstance(field, (IntegerField, FloatField))):
+            raise DataImportError(
+                'Invalid %s value %r.' % (type(field).__name__, value),
+                value=value)
+        return converted
 
     def load(self, file_obj):
         raise NotImplementedError
 
 
 class JSONImporter(Importer):
+    format = 'json'
+
     def load(self, file_obj, **kwargs):
         data = json.load(file_obj, **kwargs)
         count = 0
 
-        for row in data:
+        for row_number, row in enumerate(data, 1):
             obj = {}
             for key in row:
                 field = self.columns.get(key)
-                if field is not None:
+                if field is None:
+                    if not self.strict:
+                        obj[key] = row[key]
+                    continue
+                try:
                     obj[key] = self._import_value(field, row[key])
-                elif not self.strict:
-                    obj[key] = row[key]
+                except Exception as exc:
+                    raise self._annotate(exc, row_number, column=key,
+                                         value=row[key])
 
             if obj:
-                self.table.insert(**obj)
+                try:
+                    self.table.insert(**obj)
+                except Exception as exc:
+                    raise self._annotate(exc, row_number)
                 count += 1
 
         return count
 
 
 class CSVImporter(Importer):
+    format = 'csv'
+
     def load(self, file_obj, header=True, **kwargs):
         count = 0
-        reader = (row for row in csv.reader(file_obj, **kwargs) if row)
+        reader = csv.reader(file_obj, **kwargs)
 
         header_fields = []
         if header:
-            try:
-                header_keys = next(reader)
-            except StopIteration:
+            for header_keys in reader:
+                if header_keys:
+                    break
+            else:
                 return count
 
             for idx, key in enumerate(header_keys):
@@ -460,9 +679,19 @@ class CSVImporter(Importer):
         if not header_fields:
             return count
 
+        row_number = 0
         for row in reader:
+            if not row:
+                continue
+            row_number += 1
+            line_number = reader.line_num
             obj = {}
             for idx, name, field in header_fields:
+                if idx >= len(row):
+                    # Preserve the original headerless/short-row IndexError.
+                    raise IndexError(
+                        'list index out of range for CSV row %d (line %d), '
+                        'column %r.' % (row_number, line_number, name))
                 value = row[idx]
                 if field is None:
                     obj[name] = value
@@ -473,15 +702,24 @@ class CSVImporter(Importer):
                     value = None
                 elif isinstance(field, BooleanField):
                     value = value.lower() in ('1', 't', 'true', 'y', 'yes')
-                obj[field.name] = self._import_value(field, value)
+                try:
+                    obj[field.name] = self._import_value(field, value)
+                except Exception as exc:
+                    raise self._annotate(
+                        exc, row_number, line_number, field.name, row[idx])
 
-            self.table.insert(**obj)
+            try:
+                self.table.insert(**obj)
+            except Exception as exc:
+                raise self._annotate(exc, row_number, line_number)
             count += 1
 
         return count
 
 
 class TSVImporter(CSVImporter):
+    format = 'tsv'
+
     def load(self, file_obj, header=True, **kwargs):
         kwargs.setdefault('delimiter', '\t')
         return super(TSVImporter, self).load(file_obj, header, **kwargs)

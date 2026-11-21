@@ -1080,7 +1080,7 @@ Introspection:
 
       Export data to a file.
 
-   .. method:: thaw(table, format='csv', filename=None, file_obj=None, strict=False, encoding='utf8', iso8601_datetimes=False, base64_bytes=False, **kwargs)
+   .. method:: thaw(table, format='csv', filename=None, file_obj=None, strict=False, encoding='utf8', iso8601_datetimes=False, base64_bytes=False, atomic=False, **kwargs)
 
       :param str table: The name of the table to load data into.
       :param format: Input format. By default, *csv* and *json* are supported.
@@ -1092,10 +1092,23 @@ Introspection:
       :param bool iso8601_datetimes: Decode datetimes and dates from ISO 8601 format.
       :param bool base64_bytes: Decode BLOB field-data from base64. By default hex
          is assumed.
+      :param bool atomic: Import all-or-nothing. New rows and columns are only
+         kept when every row succeeds.
       :param kwargs: Arbitrary parameters for import-specific functionality.
 
       Import data from a file into ``table``. If ``strict=False`` (default),
       new columns are added automatically.
+
+      With ``atomic=True`` the import runs in its own transaction boundary. If
+      the caller already has a transaction open, a savepoint is used, so a
+      failed import is undone without committing or rolling-back the caller's
+      work. Newly-added columns are removed on failure, and are also removed
+      from the cached model if an enclosing transaction is later rolled-back.
+
+      Conversion failures carry the offending ``row_number`` (logical row,
+      header/blank lines excluded), ``line_number`` (physical CSV line) and
+      ``column``, either on a :class:`DataImportError` or on the original
+      exception type.
 
    .. method:: connect()
                close()
@@ -1169,7 +1182,7 @@ Introspection:
          is used.
       :param kwargs: Arbitrary parameters for export-specific functionality.
 
-   .. method:: thaw(format='csv', filename=None, file_obj=None, strict=False, encoding='utf8', iso8601_datetimes=False, base64_bytes=False, **kwargs)
+   .. method:: thaw(format='csv', filename=None, file_obj=None, strict=False, encoding='utf8', iso8601_datetimes=False, base64_bytes=False, atomic=False, **kwargs)
 
       :param format: Input format. By default, *csv* and *json* are supported.
       :param filename: Filename to read data from.
@@ -1180,6 +1193,8 @@ Introspection:
       :param bool iso8601_datetimes: Decode datetimes and dates from ISO 8601 format.
       :param bool base64_bytes: Decode BLOB field-data from base64. By default hex
          is assumed.
+      :param bool atomic: Import all-or-nothing. New rows and columns are only
+         kept when every row succeeds.
       :param kwargs: Arbitrary parameters for import-specific functionality.
 
 
