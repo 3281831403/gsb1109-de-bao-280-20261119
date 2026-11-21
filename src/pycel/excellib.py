@@ -17,11 +17,13 @@ from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP, ROUND_UP
 import numpy as np
 
 from pycel.excelutil import (
+    AddressRange,
     coerce_to_number,
     DIV0,
     ERROR_CODES,
     flatten,
     handle_ifs,
+    is_address,
     is_array_arg,
     is_number,
     list_like,
@@ -32,6 +34,7 @@ from pycel.excelutil import (
 from pycel.lib.function_helpers import (
     excel_helper,
     excel_math_func,
+    get_eval_name_space,
 )
 
 
@@ -319,6 +322,7 @@ def sign(value):
     return -1 if value < 0 else int(bool(value))
 
 
+@excel_helper(cse_params=None, err_str_params=None)
 def sum_(*args):
     data = _numerics(*args)
     if isinstance(data, str):
@@ -328,26 +332,67 @@ def sum_(*args):
     return sum(data)
 
 
+@excel_helper(cse_params=None, err_str_params=None, ref_params=2)
 def sumif(rng, criteria, sum_range=None):
     # Excel reference: https://support.microsoft.com/en-us/office/
     #   SUMIF-function-169b8c99-c05c-4483-a712-1697a653039b
 
-    # WARNING:
-    # - The following is not currently implemented:
-    #  The sum_range argument does not have to be the same size and shape as
-    #  the range argument. The actual cells that are added are determined by
-    #  using the upper leftmost cell in the sum_range argument as the
-    #  beginning cell, and then including cells that correspond in size and
-    #  shape to the range argument.
+    if isinstance(rng, str) and rng in ERROR_CODES:
+        return rng
+    if isinstance(sum_range, str) and sum_range in ERROR_CODES:
+        return sum_range
 
     if sum_range is None:
         sum_range = rng
+    elif is_address(sum_range):
+        # The sum_range only needs its upper left corner: extend it to match
+        # the shape of the criteria range.
+        if not list_like(rng):
+            rng = ((rng, ), )
+        sum_range = _extend_range(sum_range, rng)
+        _R_ = get_eval_name_space().get('_R_')
+        if _R_ is not None:
+            sum_range = _R_(sum_range.address)
     return sumifs(sum_range, rng, criteria)
 
 
+def _extend_range(sum_range, rng):
+    """Extend a (possibly single cell) sum_range to the size of rng"""
+    try:
+        address = sum_range.start if is_address(sum_range) else AddressRange(sum_range)
+        if is_address(rng):
+            height, width = rng.size.height, rng.size.width
+        else:
+            height, width = len(rng), len(rng[0])
+        return AddressRange((
+            address.start.col_idx, address.start.row,
+            address.start.col_idx + width - 1,
+            address.start.row + height - 1,
+        ), sheet=address.sheet)
+    except (AssertionError, IndexError, TypeError, ValueError):
+        return sum_range
+
+
+@excel_helper(cse_params=None, err_str_params=None, ref_params=0)
 def sumifs(sum_range, *args):
     # Excel reference: https://support.microsoft.com/en-us/office/
     #   SUMIFS-function-C9E748F5-7EA7-455D-9406-611CEBCE642B
+    for arg in args[::2]:
+        if isinstance(arg, str) and arg in ERROR_CODES:
+            return arg
+
+    if is_address(sum_range):
+        if sum_range.start == sum_range.end and args:
+            # a single cell anchor is extended to match the criteria range
+            sum_range = _extend_range(sum_range, args[0])
+        _R_ = get_eval_name_space().get('_R_')
+        if _R_ is not None:
+            sum_range = _R_(sum_range.address)
+        else:
+            # no evaluation context (direct call)
+            sum_range = tuple(
+                tuple(addr for addr in row) for row in sum_range.resolve_range)
+
     if not list_like(sum_range):
         sum_range = ((sum_range, ), )
 
@@ -368,6 +413,7 @@ def sumifs(sum_range, *args):
     return sum(numerics)
 
 
+@excel_helper(cse_params=None, err_str_params=None)
 def sumproduct(*args):
     # Excel reference: https://support.microsoft.com/en-us/office/
     #   SUMPRODUCT-function-16753E75-9F68-4874-94AC-4D2145A2FD2E

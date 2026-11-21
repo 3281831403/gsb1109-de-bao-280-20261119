@@ -81,6 +81,12 @@ class ExcelCompiler:
         # directed graph for cell dependencies
         self.dep_graph = nx.DiGraph()
 
+        # dynamically resolved references (e.g. INDIRECT/OFFSET) per formula
+        self._dynamic_deps = {}
+
+        # formula currently being evaluated, used to register dynamic refs
+        self._eval_stack = []
+
         # cell address to Cell mapping, cells and ranges already built
         self.cell_map = {}
 
@@ -124,7 +130,7 @@ class ExcelCompiler:
         # code objects are not serializable
         state = dict(self.__dict__)
         to_removes = '_eval excel log graph_todos range_todos ' \
-                     'conditional_formats'.split()
+                     'conditional_formats _eval_stack'.split()
         for to_remove in to_removes:
             if to_remove in state:    # pragma: no branch
                 state[to_remove] = None
@@ -133,6 +139,9 @@ class ExcelCompiler:
     def __setstate__(self, d):
         self.__dict__.update(d)
         self.log = pycel_logger
+        self._eval_stack = []
+        if not hasattr(self, '_dynamic_deps'):  # pragma: no cover
+            self._dynamic_deps = {}
 
     @staticmethod
     def _compute_file_md5_digest(filename):
@@ -158,7 +167,7 @@ class ExcelCompiler:
     def eval(self):
         if self._eval is None:
             eval_ctx = ExcelFormula.build_eval_context(
-                self._evaluate, self._evaluate_range,
+                self._evaluate_ref, self._evaluate_range_ref,
                 self.log, plugins=self._plugin_modules)
 
             if self.cycles:
@@ -797,6 +806,78 @@ class ExcelCompiler:
 
         return cell_range.value
 
+    def _evaluate_ref(self, address):
+        """Evaluate a cell reference, recording any dynamically resolved dep"""
+        self._record_dynamic_ref(address)
+        return self._evaluate(address)
+
+    def _evaluate_range_ref(self, address):
+        """Evaluate a range reference, recording any dynamically resolved dep"""
+        self._record_dynamic_ref(address)
+        return self._evaluate_range(
+            address.address if is_address(address) else address)
+
+    def _static_needed_addresses(self, cell):
+        return {addr.address for addr in cell.needed_addresses}
+
+    def _record_dynamic_ref(self, address):
+        """Remember a reference resolved at formula run time (INDIRECT/OFFSET)"""
+        if not self._eval_stack:
+            return
+
+        if isinstance(address, str):
+            if address in ERROR_CODES:
+                return
+            try:
+                address = AddressRange.create(address)
+            except ValueError:
+                return
+        elif not is_address(address):
+            return
+
+        address_str = address.address
+        if address_str in ERROR_CODES:
+            return
+
+        dependent_addr, static_addrs, dynamic_addrs = self._eval_stack[-1]
+        if address_str not in static_addrs:
+            dynamic_addrs.add(address_str)
+
+    def _sync_dynamic_deps(self, cell, dynamic_addrs):
+        """Replace the dynamic edges for `cell` with the newly resolved refs"""
+        dependent_addr = cell.address.address
+        old_addrs = self._dynamic_deps.get(dependent_addr, set())
+        dynamic_addrs = set(dynamic_addrs)
+
+        if dynamic_addrs - old_addrs:
+            # make sure the newly referenced cells/ranges are in the graph
+            missing = dynamic_addrs - old_addrs
+            missing = tuple(
+                AddressRange.create(addr) for addr in missing
+                if getattr(self, 'excel', None) is not None)
+            if missing:
+                self._gen_graph(missing)
+
+        if cell not in self.dep_graph:
+            self.dep_graph.add_node(cell)
+
+        for address_str in old_addrs - dynamic_addrs:
+            ref_cell = self.cell_map.get(address_str)
+            if ref_cell is not None and self.dep_graph.has_edge(ref_cell, cell):
+                self.log.info(f"Removing dynamic dependency: {address_str} -> {dependent_addr}")
+                self.dep_graph.remove_edge(ref_cell, cell)
+
+        for address_str in dynamic_addrs - old_addrs:
+            ref_cell = self.cell_map.get(address_str)
+            if ref_cell is not None:
+                self.log.info(f"Adding dynamic dependency: {address_str} -> {dependent_addr}")
+                self.dep_graph.add_edge(ref_cell, cell)
+
+        if dynamic_addrs:
+            self._dynamic_deps[dependent_addr] = dynamic_addrs
+        else:
+            self._dynamic_deps.pop(dependent_addr, None)
+
     def _evaluate(self, address):
         """Evaluate a single cell"""
         if address not in self.cell_map:
@@ -811,7 +892,18 @@ class ExcelCompiler:
 
             elif cell.python_code:
                 self.log.debug(f"Evaluating: {address}, {cell.python_code}")
-                value = self.eval(cell)
+                dynamic_addrs = set()
+                self._eval_stack.append(
+                    (address, self._static_needed_addresses(cell), dynamic_addrs))
+                try:
+                    value = self.eval(cell)
+                    if is_address(value):
+                        # a formula may return a reference directly, e.g. INDIRECT()
+                        self._record_dynamic_ref(value)
+                finally:
+                    self._eval_stack.pop()
+                    self._sync_dynamic_deps(cell, dynamic_addrs)
+
                 if is_address(value):
                     # eval produced an address (aka: a reference)
                     if value.is_range:

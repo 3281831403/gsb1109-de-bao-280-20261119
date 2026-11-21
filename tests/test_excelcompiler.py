@@ -1165,3 +1165,140 @@ def test_evaluate_unary_minus_binds_tighter_than_exponent():
     assert excel_compiler.evaluate('B4') == 25
     assert excel_compiler.evaluate('B5') == 0.25
     assert excel_compiler.evaluate('B6') is True
+
+
+def _dynamic_indirect_workbook():
+    """Workbook with a config driven INDIRECT, plus fixed references to 'A'"""
+    wb = Workbook()
+    report = wb.active
+    report.title = 'Report'
+    old = wb.create_sheet('A')
+    new = wb.create_sheet('B')
+
+    # The two detail blocks total the same value: 60.
+    for sheet, values in ((old, (10, 20, 30)), (new, (10, 20, 30))):
+        for row, value in enumerate(values, start=2):
+            sheet[f'B{row}'] = value
+
+    old['D1'] = 3   # only used by the fixed reference report column
+    old['D2'] = 5   # shared by the fixed and the criteria report columns
+
+    report['B1'] = 'A!B2:B4'
+
+    # dynamic column: follows the configured INDIRECT target
+    report['C1'] = '=SUM(INDIRECT(B1))'
+    # fixed column: always points at A, sharing A!D2 with the third column
+    report['D1'] = '=SUM(A!B2:B4)+A!D2+A!D1'
+    # third column: configured criteria source with a fixed reference to A
+    report['E1'] = '=SUMIF(INDIRECT(B1),">0",A!D2)'
+
+    return wb, old, new
+
+
+def _count_formula_calcs(excel_compiler, addresses):
+    """Wrap the compiled lambdas to count formula executions per cell"""
+    counts = {address: 0 for address in addresses}
+
+    def counting_eval(cell, cse_array_address=None):
+        address = cell.address.address
+        if address in counts:
+            counts[address] += 1
+        return eval_func(cell, cse_array_address=cse_array_address)
+
+    eval_func = excel_compiler.eval
+    excel_compiler._eval = counting_eval
+
+    def read_and_reset():
+        values = excel_compiler.evaluate(addresses)
+        result = dict(counts)
+        for address in counts:
+            counts[address] = 0
+        return values, result
+
+    return read_and_reset
+
+
+def test_indirect_switch_moves_dynamic_dependencies():
+    wb, old, new = _dynamic_indirect_workbook()
+    excel_compiler = ExcelCompiler(excel=wb)
+    addresses = ['Report!C1', 'Report!D1', 'Report!E1']
+    read_and_reset = _count_formula_calcs(excel_compiler, addresses)
+
+    # Same totals at both detail blocks, but switching still has to move
+    # the dependency from A to B on the very first read.
+    assert [60, 68, 5] == excel_compiler.evaluate(addresses)
+    read_and_reset()
+
+    excel_compiler.set_value('Report!B1', 'B!B2:B4')
+    values, counts = read_and_reset()
+    assert [60, 68, 5] == values
+    assert {'Report!C1': 1, 'Report!D1': 0, 'Report!E1': 1} == counts
+
+    # the dynamic columns follow B, the fixed reference still follows A
+    excel_compiler.set_value('B!B2', 15)
+    values, counts = read_and_reset()
+    assert [65, 68, 5] == values
+    assert {'Report!C1': 1, 'Report!D1': 0, 'Report!E1': 1} == counts
+
+    # A!D2 is shared by the second and third columns
+    excel_compiler.set_value('A!D2', 6)
+    values, counts = read_and_reset()
+    assert [65, 69, 6] == values
+    assert {'Report!C1': 0, 'Report!D1': 1, 'Report!E1': 1} == counts
+
+    # A!D1 is only used by the fixed reference column
+    excel_compiler.set_value('A!D1', 4)
+    values, counts = read_and_reset()
+    assert [65, 70, 6] == values
+    assert {'Report!C1': 0, 'Report!D1': 1, 'Report!E1': 0} == counts
+
+    # B details are not visible to the fixed reference column
+    assert 70 == excel_compiler.evaluate('Report!D1')
+
+
+def test_indirect_switch_invalid_config_then_back():
+    wb, old, new = _dynamic_indirect_workbook()
+    excel_compiler = ExcelCompiler(excel=wb)
+    addresses = ['Report!C1', 'Report!D1', 'Report!E1']
+    read_and_reset = _count_formula_calcs(excel_compiler, addresses)
+
+    assert [60, 68, 5] == excel_compiler.evaluate(addresses)
+    read_and_reset()
+
+    excel_compiler.set_value('Report!B1', 'B!B2:B4')
+    assert [60, 68, 5] == excel_compiler.evaluate(addresses)
+    read_and_reset()
+
+    excel_compiler.set_value('Report!B1', '#REF!')
+    values, counts = read_and_reset()
+    assert ['#REF!', 68, '#REF!'] == values
+    assert {'Report!C1': 1, 'Report!D1': 0, 'Report!E1': 1} == counts
+
+    # changing the previously dynamic target B must not trigger a recalc
+    excel_compiler.set_value('B!B2', 25)
+    values, counts = read_and_reset()
+    assert ['#REF!', 68, '#REF!'] == values
+    assert {'Report!C1': 0, 'Report!D1': 0, 'Report!E1': 0} == counts
+
+    # nor is the dynamic column still wired to A after the invalid config
+    excel_compiler.set_value('A!B3', 35)
+    values, counts = read_and_reset()
+    assert ['#REF!', 83, '#REF!'] == values
+    assert {'Report!C1': 0, 'Report!D1': 1, 'Report!E1': 0} == counts
+
+    # the fixed reference column still reacts to A
+    excel_compiler.set_value('A!D2', 7)
+    values, counts = read_and_reset()
+    assert ['#REF!', 85, '#REF!'] == values
+    assert {'Report!C1': 0, 'Report!D1': 1, 'Report!E1': 1} == counts
+
+    # switching back re-registers A as the dynamic target
+    excel_compiler.set_value('Report!B1', 'A!B2:B4')
+    values, counts = read_and_reset()
+    assert [75, 85, 7] == values
+    assert {'Report!C1': 1, 'Report!D1': 0, 'Report!E1': 1} == counts
+
+    excel_compiler.set_value('A!B2', 12)
+    values, counts = read_and_reset()
+    assert [77, 87, 7] == values
+    assert {'Report!C1': 1, 'Report!D1': 1, 'Report!E1': 1} == counts

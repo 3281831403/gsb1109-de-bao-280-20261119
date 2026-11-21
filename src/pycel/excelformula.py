@@ -31,7 +31,11 @@ from pycel.excelutil import (
     PyCelException,
     uniqueify,
 )
-from pycel.lib.function_helpers import load_functions
+from pycel.lib.function_helpers import (
+    load_functions,
+    pop_eval_name_space,
+    push_eval_name_space,
+)
 from pycel.lib.function_info import func_status_msg
 
 
@@ -527,6 +531,26 @@ class FunctionNode(ASTNode):
         to_emit.append(f'"{self.cell.sheet}"')
         return f'indirect({", ".join(to_emit)})'
 
+    @staticmethod
+    def _emit_as_reference(node):
+        """Emit a single cell reference for functions that need the anchor"""
+        emit = node.emit
+        if emit.startswith('_C_("'):
+            emit = emit.replace('_C_(', '_REF_(', 1)
+        return emit
+
+    def func_sumif(self):
+        to_emit = list(c.emit for c in self.children)
+        if len(to_emit) > 2:
+            to_emit[2] = self._emit_as_reference(self.children[2])
+        return f'sumif({", ".join(to_emit)})'
+
+    def func_sumifs(self):
+        to_emit = list(c.emit for c in self.children)
+        if to_emit:
+            to_emit[0] = self._emit_as_reference(self.children[0])
+        return f'sumifs({", ".join(to_emit)})'
+
     SUBTOTAL_FUNCS = {
         1: 'average',
         2: 'count',
@@ -972,10 +996,17 @@ class ExcelFormula:
                         msg_fmt.format(f.upper()) +
                         func_status_msg(f)[1] for f in sorted(missing))
 
+            name_space = (
+                excel_formula.compiled_lambda.__globals__
+                if excel_formula.compiled_lambda is not None else {})
             try:
                 with in_array_formula_context(cse_array_address):
-                    ret_val = in_array_formula_context.fit_to_range(
-                        excel_formula.compiled_lambda())
+                    push_eval_name_space(name_space)
+                    try:
+                        ret_val = in_array_formula_context.fit_to_range(
+                            excel_formula.compiled_lambda())
+                    finally:
+                        pop_eval_name_space()
 
             except NameError:
                 error_logger('error', excel_formula.python_code,

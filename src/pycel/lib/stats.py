@@ -59,6 +59,7 @@ def _slope_intercept(Y, X):
 #     #   avedev-function-58fe8d65-2a84-4dc7-8052-f3f87b5c6639
 
 
+@excel_helper(cse_params=None, err_str_params=None)
 def average(*args):
     # Excel reference: https://support.microsoft.com/en-us/office/
     #   average-function-047bac88-d466-426c-a32b-8f33eb960cf6
@@ -78,6 +79,7 @@ def average(*args):
     #   averagea-function-f5f84098-d453-4f4c-bbba-3d2c66356091
 
 
+@excel_helper(cse_params=None, err_str_params=None)
 def averageif(rng, criteria, average_range=None):
     # Excel reference: https://support.microsoft.com/en-us/office/
     #   averageif-function-faec8e2e-0dec-4308-af69-f5576d8ac642
@@ -94,6 +96,7 @@ def averageif(rng, criteria, average_range=None):
     return averageifs(average_range, rng, criteria)
 
 
+@excel_helper(cse_params=None, err_str_params=None)
 def averageifs(average_range, *args):
     # Excel reference: https://support.microsoft.com/en-us/office/
     #   AVERAGEIFS-function-48910C45-1FC0-4389-A028-F7C5C3001690
@@ -179,6 +182,7 @@ def averageifs(average_range, *args):
     #   correl-function-995dcef7-0c0a-4bed-a3fb-239d7b68ca92
 
 
+@excel_helper(cse_params=None, err_str_params=None)
 def count(*args):
     # Excel reference: https://support.microsoft.com/en-us/office/
     #   COUNT-function-a59cd7fc-b623-4d93-87a4-d23bf411294c
@@ -197,6 +201,7 @@ def count(*args):
     #   countblank-function-6a92d772-675c-4bee-b346-24af6bd3ac22
 
 
+@excel_helper(cse_params=None, err_str_params=None)
 def countif(rng, criteria):
     # Excel reference: https://support.microsoft.com/en-us/office/
     #   COUNTIF-function-e0de10c6-f885-4e71-abb4-1f464816df34
@@ -206,6 +211,7 @@ def countif(rng, criteria):
     return len(valid)
 
 
+@excel_helper(cse_params=None, err_str_params=None)
 def countifs(*args):
     # Excel reference: https://support.microsoft.com/en-us/office/
     #   COUNTIFS-function-dda3dc6e-f74e-4aee-88bc-aa8c2a866842
@@ -521,6 +527,7 @@ def linest(Y, X=None, const=None, stats=None):
     #   lognorm-inv-function-fe79751a-f1f2-4af8-a0a1-e151b2d4f600
 
 
+@excel_helper(cse_params=None, err_str_params=None)
 def max_(*args):
     # Excel reference: https://support.microsoft.com/en-us/office/
     #   max-function-e0012414-9ac8-4b34-9a47-73e662c08098
@@ -542,6 +549,7 @@ def max_(*args):
     #   maxa-function-814bda1e-3840-4bff-9365-2f59ac2ee62d
 
 
+@excel_helper(cse_params=None, err_str_params=None)
 def maxifs(max_range, *args):
     # Excel reference: https://support.microsoft.com/en-us/office/
     #   maxifs-function-dfd611e6-da2c-488a-919b-9b6376b28883
@@ -573,6 +581,7 @@ def maxifs(max_range, *args):
     #   median-function-d0916313-4753-414c-8537-ce85bdd967d2
 
 
+@excel_helper(cse_params=None, err_str_params=None)
 def min_(*args):
     # Excel reference: https://support.microsoft.com/en-us/office/
     #   min-function-61635d12-920f-4ce2-a70f-96f202dcc152
@@ -589,6 +598,7 @@ def min_(*args):
         return min(data)
 
 
+@excel_helper(cse_params=None, err_str_params=None)
 def minifs(min_range, *args):
     # Excel reference: https://support.microsoft.com/en-us/office/
     #   minifs-function-6ca1ddaa-079b-4e74-80cc-72eef32e6599

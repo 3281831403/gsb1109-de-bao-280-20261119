@@ -33,6 +33,24 @@ ALL_ARG_INDICES = frozenset(range(512))
 star_args = set()
 
 
+# Stack of the name spaces for formulas currently being evaluated.  This
+# gives library functions access to the workbook evaluator (_C_/_R_) without
+# depending on module level state.
+_eval_name_spaces = []
+
+
+def push_eval_name_space(name_space):
+    _eval_name_spaces.append(name_space)
+
+
+def pop_eval_name_space():
+    _eval_name_spaces.pop()
+
+
+def get_eval_name_space():
+    return _eval_name_spaces[-1] if _eval_name_spaces else {}
+
+
 def excel_helper(cse_params=None,
                  bool_params=None,
                  err_str_params=-1,
@@ -308,10 +326,10 @@ def refs_wrapper(f, name_space, param_indices=None):
                 yield arg
             elif isinstance(arg, AddressCell):
                 # resolve cell if this is not reference param
-                yield _C_(arg.address)
+                yield _C_(arg.address) if _C_ is not None else arg
             elif isinstance(arg, AddressRange):
                 # resolve range if this is not reference param
-                yield _R_(arg.address)
+                yield _R_(arg.address) if _R_ is not None else arg
             else:
                 yield arg
 
