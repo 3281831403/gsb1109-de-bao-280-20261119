@@ -31,6 +31,11 @@ from sqlfluff.core.config.file import (
 from sqlfluff.core.errors import SQLFluffUserError
 from sqlfluff.core.helpers.dict import nested_combine
 from sqlfluff.core.helpers.file import iter_intermediate_paths
+from sqlfluff.core.helpers.provenance import (
+    ConfigSource,
+    merge_sources,
+    sources_from_mapping,
+)
 from sqlfluff.core.types import ConfigMappingType
 
 # Instantiate the config logger
@@ -125,12 +130,36 @@ def load_config_file(
     Returns:
         :obj:`ConfigMappingType`: A nested dictionary of config values.
     """
+    return load_config_file_with_sources(file_dir, file_name, configs)[0]
+
+
+def load_config_file_with_sources(
+    file_dir: str,
+    file_name: str,
+    configs: Optional[ConfigMappingType] = None,
+) -> tuple[ConfigMappingType, dict[tuple[str, ...], ConfigSource]]:
+    """Load a config file and record the source of each value.
+
+    This is the provenance-aware counterpart to :func:`load_config_file`.
+    Only the values loaded from ``file_name`` are attributed to that file;
+    the keys of any provided ``configs`` keep their existing sources when
+    the results are merged by the caller.
+
+    Args:
+        file_dir: The directory containing the config file.
+        file_name: The config file name.
+        configs: Optional base configs to merge onto.
+
+    Returns:
+        A tuple of the combined config and the absolute key paths loaded
+        from this file.
+    """
     file_path = os.path.join(file_dir, file_name)
     raw_config = load_config_file_as_dict(file_path)
-    # We always run `nested_combine()` because it has the side effect
-    # of making a copy of the objects provided. This prevents us
-    # from editing items which also sit within the cache.
-    return nested_combine(configs or {}, raw_config)
+    file_sources = sources_from_mapping(
+        raw_config, os.path.abspath(file_path), kind="file"
+    )
+    return nested_combine(configs or {}, raw_config), file_sources
 
 
 def load_config_resource(package: str, file_name: str) -> ConfigMappingType:
@@ -190,14 +219,34 @@ def load_config_string(
     Returns:
         :obj:`ConfigMappingType`: A nested dictionary of config values.
     """
+    return load_config_string_with_sources(
+        config_string, configs=configs, working_path=working_path
+    )[0]
+
+
+def load_config_string_with_sources(
+    config_string: str,
+    configs: Optional[ConfigMappingType] = None,
+    working_path: Optional[str] = None,
+    source_path: str = "<config string>",
+) -> tuple[ConfigMappingType, dict[tuple[str, ...], ConfigSource]]:
+    """Load a config from a string and record the source of each value.
+
+    Args:
+        config_string: The raw config string.
+        configs: Optional base configs to merge onto.
+        working_path: The working path used to resolve any paths in the config.
+        source_path: The label to attribute values to.
+
+    Returns:
+        A tuple of the combined config and the key paths loaded from the string.
+    """
     filepath = working_path or os.getcwd()
     raw_config = load_config_string_as_dict(
         config_string, filepath, logging_reference="<config string>"
     )
-    # We always run `nested_combine()` because it has the side effect
-    # of making a copy of the objects provided. This prevents us
-    # from editing items which also sit within the cache.
-    return nested_combine(configs or {}, raw_config)
+    string_sources = sources_from_mapping(raw_config, source_path, kind="string")
+    return nested_combine(configs or {}, raw_config), string_sources
 
 
 @cache
@@ -220,6 +269,27 @@ def load_config_at_path(path: str) -> ConfigMappingType:
     results, such that configuration can be reused between files without
     reloading the information from disk.
     """
+    return load_config_at_path_with_sources(path)[0]
+
+
+@cache
+def load_config_at_path_with_sources(
+    path: str,
+) -> tuple[ConfigMappingType, dict[tuple[str, ...], ConfigSource]]:
+    """Load config files at a path, recording sources.
+
+    Args:
+        path: The directory to search for config files.
+
+    Returns:
+        A tuple of the combined config and the source of each key path.
+        Keys in higher priority files overwrite those from lower priority
+        files, and the recorded source follows the winning value.
+
+    This mirrors :func:`load_config_at_path` and is cached for the same
+    reason: callers should not need to re-read individual files once a path
+    has been loaded.
+    """
     # The potential filenames we would look for at this path.
     # NB: later in this list overwrites earlier
     filename_options = [
@@ -231,6 +301,7 @@ def load_config_at_path(path: str) -> ConfigMappingType:
     ]
 
     configs: ConfigMappingType = {}
+    sources: dict[tuple[str, ...], ConfigSource] = {}
 
     if os.path.isdir(path):
         p = path
@@ -252,18 +323,37 @@ def load_config_at_path(path: str) -> ConfigMappingType:
         # file and raise an `IsADirectoryError`.
         # https://github.com/sqlfluff/sqlfluff/issues/6617
         if fname in d and os.path.isfile(os.path.join(p, fname)):
-            configs = load_config_file(p, fname, configs=configs)
+            configs, file_sources = load_config_file_with_sources(
+                p, fname, configs=configs
+            )
+            sources.update(file_sources)
 
-    return configs
+    return configs, sources
 
 
 def _load_user_appdir_config() -> ConfigMappingType:
     """Load the config from the user's OS specific appdir config directory."""
+    return _load_user_appdir_config_with_sources()[0]
+
+
+def _load_user_appdir_config_with_sources() -> tuple[
+    ConfigMappingType, dict[tuple[str, ...], ConfigSource]
+]:
+    """Load the user appdir config and its sources."""
     user_config_dir_path = _get_user_config_dir_path(sys.platform)
-    if os.path.exists(user_config_dir_path):
-        return load_config_at_path(user_config_dir_path)
-    else:
-        return {}
+    if not os.path.exists(user_config_dir_path):
+        return {}, {}
+    config = load_config_at_path(user_config_dir_path)
+    if not config:
+        return {}, {}
+    try:
+        _, sources = load_config_at_path_with_sources(user_config_dir_path)
+    except OSError:  # pragma: no cover
+        # A caller may have supplied configs for this path without the path
+        # being readable (e.g. in tests). Attribute the values to the directory
+        # label rather than failing the load.
+        sources = sources_from_mapping(config, user_config_dir_path, kind="file")
+    return config, sources
 
 
 def load_config_up_to_path(
@@ -293,16 +383,50 @@ def load_config_up_to_path(
     or user configs (e.g. in ``appdir`` or home (``~``)), then any local
     project configuration and then any explicitly specified config paths.
     """
+    return load_config_up_to_path_with_sources(
+        path,
+        extra_config_path=extra_config_path,
+        ignore_local_config=ignore_local_config,
+    )[0]
+
+
+def load_config_up_to_path_with_sources(
+    path: str,
+    extra_config_path: Optional[str] = None,
+    ignore_local_config: bool = False,
+) -> tuple[ConfigMappingType, dict[tuple[str, ...], ConfigSource]]:
+    """Load config files up to a path, recording the source of each value.
+
+    This mirrors :func:`load_config_up_to_path`. Sources are merged in the
+    same order as values, so the recorded source is always the one which
+    supplied the winning value. Values only present in the plugin defaults
+    are attributed to ``<default>``.
+
+    Args:
+        path: The target path to load config files for.
+        extra_config_path: An optional additional config file to load last.
+        ignore_local_config: If True, skip home and appdir configuration.
+
+    Returns:
+        A tuple of the combined config and the source of each key path.
+    """
     # 1) AppDir & Home config
     if not ignore_local_config:
-        user_appdir_config = _load_user_appdir_config()
-        user_config = load_config_at_path(os.path.expanduser("~"))
+        user_appdir_config, user_appdir_sources = (
+            _load_user_appdir_config_with_sources()
+        )
+        user_config, user_config_sources = load_config_at_path_with_sources(
+            os.path.expanduser("~")
+        )
     else:
         user_config, user_appdir_config = {}, {}
+        user_config_sources, user_appdir_sources = {}, {}
 
     # 3) Local project config
     parent_config_stack = []
+    parent_sources = []
     config_stack = []
+    config_sources = []
     if not ignore_local_config:
         # Finding all paths between here and the home
         # directory. We could start at the root of the filesystem,
@@ -317,17 +441,22 @@ def load_config_up_to_path(
         # directory, since they are both covered by other code
         # here
         parent_config_paths = parent_config_paths[1:-1]
-        parent_config_stack = [
-            load_config_at_path(str(p.resolve())) for p in list(parent_config_paths)
-        ]
+        for p in list(parent_config_paths):
+            cfg, srcs = load_config_at_path_with_sources(str(p.resolve()))
+            parent_config_stack.append(cfg)
+            parent_sources.append(srcs)
         # Resolve paths to ensure caching is accurate.
         config_paths = iter_intermediate_paths(Path(path).absolute(), Path.cwd())
-        config_stack = [load_config_at_path(str(p.resolve())) for p in config_paths]
+        for p in config_paths:
+            cfg, srcs = load_config_at_path_with_sources(str(p.resolve()))
+            config_stack.append(cfg)
+            config_sources.append(srcs)
 
     # 4) Extra config paths.
     # When calling `load_config_file_as_dict` we resolve the path first so that caching
     # is more efficient.
     extra_config = {}
+    extra_sources: dict[tuple[str, ...], ConfigSource] = {}
     if extra_config_path:
         # Expand `~` once so the directory check and resolution stay consistent.
         # `Path.resolve()` does not expand `~`, so without this a quoted path
@@ -351,14 +480,27 @@ def load_config_up_to_path(
             raise SQLFluffUserError(
                 f"Extra config path '{extra_config_path}' does not exist."
             )
+        extra_sources = sources_from_mapping(
+            extra_config,
+            os.path.abspath(os.path.expanduser(extra_config_path)),
+            kind="file",
+        )
 
-    return nested_combine(
+    config = nested_combine(
         user_appdir_config,
         user_config,
         *parent_config_stack,
         *config_stack,
         extra_config,
     )
+    sources = merge_sources(
+        user_appdir_sources,
+        user_config_sources,
+        *parent_sources,
+        *config_sources,
+        extra_sources,
+    )
+    return config, sources
 
 
 class ConfigLoader:

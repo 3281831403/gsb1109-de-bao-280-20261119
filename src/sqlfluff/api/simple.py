@@ -210,3 +210,43 @@ def parse(
     record = root_variant.tree.as_record(show_raw=True)
     assert record
     return record
+
+
+def explain(
+    sql: str,
+    dialect: Optional[str] = None,
+    rules: Optional[list[str]] = None,
+    exclude_rules: Optional[list[str]] = None,
+    config: Optional[FluffConfig] = None,
+    config_path: Optional[str] = None,
+) -> dict[str, Any]:
+    """Explain how a SQL string was configured for linting.
+
+    This lints the string exactly as :func:`lint` would, then returns the
+    provenance recorded for that run: the dialect actually used and where it
+    was read from, the rules which ran, why each rule was included or
+    excluded, and where each rule parameter finally used came from. The report
+    is built from what was read during linting; it does not re-scan the disk.
+
+    Args:
+        sql: The SQL to explain.
+        dialect: A reference to the dialect of the SQL. Defaults to ``ansi``.
+        rules: A list of rule references to include. Defaults to None.
+        exclude_rules: A list of rule references to exclude. Defaults to None.
+        config: A configuration object to use. Defaults to None.
+        config_path: A path to a ``.sqlfluff`` config, used when ``config`` is
+            not provided. Defaults to None.
+
+    Returns:
+        A JSON-friendly dict describing the lint run's provenance.
+    """
+    cfg = config or get_simple_config(
+        dialect=dialect,
+        rules=rules,
+        exclude_rules=exclude_rules,
+        config_path=config_path,
+    )
+    linter = Linter(config=cfg)
+    linted_file = linter.lint_string(sql)
+    assert linted_file.provenance is not None
+    return linted_file.provenance.to_dict()

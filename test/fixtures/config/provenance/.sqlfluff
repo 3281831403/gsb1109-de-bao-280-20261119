@@ -1,0 +1,7 @@
+[sqlfluff]
+dialect = postgres
+templater = raw
+rules = references
+
+[sqlfluff:rules]
+single_table_references = qualified

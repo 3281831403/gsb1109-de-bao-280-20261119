@@ -23,7 +23,7 @@ import re
 import threading
 from collections import defaultdict, namedtuple
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -36,6 +36,7 @@ from typing import (
 import regex
 
 from sqlfluff.core.errors import SQLFluffUserError, SQLLintError
+from sqlfluff.core.helpers.provenance import ConfigSource
 from sqlfluff.core.helpers.string import split_comma_separated_string
 from sqlfluff.core.parser import BaseSegment, RawSegment
 from sqlfluff.core.plugin.host import is_main_process, plugins_loaded
@@ -950,6 +951,125 @@ class RuleManifest:
     rule_class: type[BaseRule]
 
 
+@dataclass(frozen=True)
+class RuleSelectionSource:
+    """A reference which selected or excluded a rule.
+
+    Attributes:
+        reference: The reference as written in config (code, name, group,
+            alias, or glob).
+        codes: The rule codes the reference expanded to within this pack.
+        source: Where the reference was read from. For an implicitly selected
+            set (the default of "all rules"), this describes the derivation
+            of the allowlist.
+    """
+
+    reference: str
+    codes: tuple[str, ...]
+    source: Optional[ConfigSource] = None
+
+    def to_dict(self) -> dict[str, object]:
+        """Return a JSON-friendly representation."""
+        return {
+            "reference": self.reference,
+            "codes": list(self.codes),
+            "source": self.source.to_dict() if self.source else None,
+        }
+
+
+@dataclass(frozen=True)
+class RuleParameterLayer:
+    """One config layer which supplied a rule parameter.
+
+    Attributes:
+        key: The rule config parameter name.
+        value: The value supplied by this layer.
+        source: Where this layer's value was read from.
+        inherited: True if this layer is the generic ``[sqlfluff:rules]``
+            section, False if it is the rule's own section.
+    """
+
+    key: str
+    value: object
+    source: Optional[ConfigSource]
+    inherited: bool
+
+    def to_dict(self) -> dict[str, object]:
+        """Return a JSON-friendly representation."""
+        return {
+            "key": self.key,
+            "value": self.value,
+            "source": self.source.to_dict() if self.source else None,
+            "inherited": self.inherited,
+        }
+
+
+@dataclass(frozen=True)
+class RuleParameterSource:
+    """The winning value and origin of a parameter passed to a rule.
+
+    Attributes:
+        key: The rule config parameter name.
+        value: The value actually passed to the rule instance.
+        source: Where the winning value was read from.
+        inherited: True if the winning value came from the generic
+            ``[sqlfluff:rules]`` section, False if it came from the rule's own
+            section. ``None`` if the value's origin was not recorded.
+        layers: Every layer which supplied this parameter, in merge order.
+            Generic values come first, then the rule specific section. This
+            makes it possible to see a specific override even when it sets the
+            same value as the generic section it shadows.
+    """
+
+    key: str
+    value: object
+    source: Optional[ConfigSource]
+    inherited: Optional[bool]
+    layers: tuple[RuleParameterLayer, ...] = ()
+
+    def to_dict(self) -> dict[str, object]:
+        """Return a JSON-friendly representation."""
+        return {
+            "key": self.key,
+            "value": self.value,
+            "source": self.source.to_dict() if self.source else None,
+            "inherited": self.inherited,
+            "layers": [layer.to_dict() for layer in self.layers],
+        }
+
+
+@dataclass(frozen=True)
+class RuleSelection:
+    """How a single rule got into, or failed to get into, a rule pack.
+
+    Attributes:
+        code: The rule code.
+        name: The rule name.
+        enabled: Whether the rule is included in the pack.
+        included_by: Allowlist references which matched the rule.
+        excluded_by: Denylist references which matched the rule.
+        parameters: Winning rule parameters and their sources.
+    """
+
+    code: str
+    name: str
+    enabled: bool
+    included_by: tuple[RuleSelectionSource, ...]
+    excluded_by: tuple[RuleSelectionSource, ...]
+    parameters: tuple[RuleParameterSource, ...]
+
+    def to_dict(self) -> dict[str, object]:
+        """Return a JSON-friendly representation."""
+        return {
+            "code": self.code,
+            "name": self.name,
+            "enabled": self.enabled,
+            "included_by": [item.to_dict() for item in self.included_by],
+            "excluded_by": [item.to_dict() for item in self.excluded_by],
+            "parameters": [item.to_dict() for item in self.parameters],
+        }
+
+
 @dataclass
 class RulePack:
     """A bundle of rules to be applied.
@@ -972,14 +1092,55 @@ class RulePack:
             diverse references) into a consolidated list of rule codes. This
             mapping contains the full set of rules, rather than just the filtered
             set present in the `rules` attribute.
+        selections (:obj:`dict`): Provenance for each rule code considered by
+            this pack. This records why a rule is included or excluded and
+            where each parameter finally used came from.
+        allowlist_source (:obj:`ConfigSource`, optional): Where the allowlist
+            list was read from. When no explicit allowlist was configured this
+            points at the default which selected all rules.
+        denylist_source (:obj:`ConfigSource`, optional): Where the denylist
+            list was read from.
     """
 
     rules: list[BaseRule]
     reference_map: dict[str, set[str]]
+    selections: dict[str, RuleSelection] = field(default_factory=dict)
+    allowlist_source: Optional[ConfigSource] = None
+    denylist_source: Optional[ConfigSource] = None
 
     def codes(self) -> Iterator[str]:
         """Returns an iterator through the codes contained in the pack."""
         return (r.code for r in self.rules)
+
+    def selection(self, code: str) -> Optional[RuleSelection]:
+        """Return the selection provenance for a rule code."""
+        return self.selections.get(code)
+
+    def sources(self) -> tuple[ConfigSource, ...]:
+        """Return the config sources which influenced this pack.
+
+        This includes the allowlist and denylist sources and the sources of
+        any parameters which were passed to included rules, de-duplicated and
+        deterministically ordered.
+        """
+        sources: dict[tuple[str, ...], ConfigSource] = {}
+        for source in (self.allowlist_source, self.denylist_source):
+            if source is not None:
+                sources[source.key_path] = source
+        for selection in self.selections.values():
+            for parameter in selection.parameters:
+                if parameter.source is not None:
+                    sources[parameter.source.key_path] = parameter.source
+        return tuple(
+            sorted(
+                sources.values(),
+                key=lambda source: (
+                    source.path,
+                    source.line if source.line is not None else -1,
+                    source.key_path,
+                ),
+            )
+        )
 
 
 class RuleSet:
@@ -1294,19 +1455,89 @@ class RuleSet:
             r for r in keylist if r in expanded_allowlist and r not in expanded_denylist
         ]
 
+        # Record which references selected or excluded each code. This mirrors
+        # `_expand_rule_refs()` exactly, but keeps the reference which matched
+        # rather than only the expanded set. Multiple references can select
+        # the same rule (e.g. a group and an individual code), and a reference
+        # which expands to a set containing the code is recorded as a match.
+        allow_matches: dict[str, list[RuleSelectionSource]] = {
+            code: [] for code in self._register
+        }
+        deny_matches: dict[str, list[RuleSelectionSource]] = {
+            code: [] for code in self._register
+        }
+        allow_source = config.get_source("rules", section="core")
+        deny_source = config.get_source("exclude_rules", section="core")
+        # When no allowlist is configured, every rule is selected. Record that
+        # as one implicit "all" selection rather than one per code, so the
+        # report matches what the user actually configured.
+        implicit_all = not config.get("rule_allowlist")
+        if implicit_all:
+            implicit_codes = tuple(sorted(self._register))
+            for code in implicit_codes:
+                allow_matches[code].append(
+                    RuleSelectionSource("all (implicit)", implicit_codes, allow_source)
+                )
+        for reference in allowlist:
+            matched_codes = self._expand_single_rule_ref(reference, reference_map)
+            if not matched_codes:
+                continue
+            # When all rules are implicitly selected, the derived allowlist is
+            # every rule code. Recording each code again as a separate selector
+            # would be noise; the implicit "all" is the real reason.
+            if implicit_all and matched_codes == set(implicit_codes):
+                continue
+            for code in sorted(matched_codes):
+                if code in allow_matches:
+                    allow_matches[code].append(
+                        RuleSelectionSource(
+                            reference, tuple(sorted(matched_codes)), allow_source
+                        )
+                    )
+        for reference in denylist:
+            matched_codes = self._expand_single_rule_ref(reference, reference_map)
+            if not matched_codes:
+                continue
+            for code in sorted(matched_codes):
+                if code in deny_matches:
+                    deny_matches[code].append(
+                        RuleSelectionSource(
+                            reference, tuple(sorted(matched_codes)), deny_source
+                        )
+                    )
+
         # Construct the kwargs for each rule and instantiate in turn.
         instantiated_rules = []
+        selections: dict[str, RuleSelection] = {}
         # Keep only config which isn't a section (for specific rule) (i.e. isn't a dict)
         # We'll handle those directly in the specific rule config section below.
         generic_rule_config = {
             k: v for k, v in rules_config.items() if not isinstance(v, dict)
         }
-        for code in keylist:
-            kwargs = {}
-            rule_class = self._register[code].rule_class
+        for code in sorted(self._register.keys()):
+            manifest = self._register[code]
+            rule_class = manifest.rule_class
+            enabled = code in keylist
             # Fetch the lookup code for the rule.
             rule_config_ref = rule_class.get_config_ref()
             specific_rule_config = config.get_section(("rules", rule_config_ref))
+            parameters = self._get_rule_parameter_sources(
+                config,
+                rule_class,
+                generic_rule_config,
+                specific_rule_config,
+            )
+            selections[code] = RuleSelection(
+                code=code,
+                name=manifest.name,
+                enabled=enabled,
+                included_by=tuple(allow_matches.get(code, ())),
+                excluded_by=tuple(deny_matches.get(code, ())),
+                parameters=parameters,
+            )
+            if not enabled:
+                continue
+            kwargs = {}
             if generic_rule_config:
                 kwargs.update(generic_rule_config)
             if specific_rule_config:
@@ -1319,7 +1550,100 @@ class RuleSet:
             # Instantiate when ready
             instantiated_rules.append(rule_class(**kwargs))
 
-        return RulePack(instantiated_rules, reference_map)
+        # Provenance for the rule selections themselves. Report the actual
+        # `rules` and `exclude_rules` keys the pack reads, rather than the
+        # derived allowlist/denylist lists, so a caller sees the location it
+        # would have to edit. When neither is set they remain the defaults.
+        allowlist_source = config.get_source("rules", section="core")
+        denylist_source = config.get_source("exclude_rules", section="core")
+
+        return RulePack(
+            instantiated_rules,
+            reference_map,
+            selections=selections,
+            allowlist_source=allowlist_source,
+            denylist_source=denylist_source,
+        )
+
+    def _expand_single_rule_ref(
+        self, reference: str, reference_map: dict[str, set[str]]
+    ) -> set[str]:
+        """Expand a single rule reference, mirroring `_expand_rule_refs`.
+
+        Args:
+            reference: A code, name, alias, group or glob expression.
+            reference_map: The reference map to resolve against.
+
+        Returns:
+            The set of rule codes the reference matches. Empty if unmatched.
+        """
+        if reference in reference_map:
+            return set(reference_map[reference])
+        r_lower = reference.lower()
+        matched: set[str] = set()
+        for key, codes in reference_map.items():
+            if fnmatch.fnmatchcase(key.lower(), r_lower):
+                matched.update(codes)
+        return matched
+
+    @staticmethod
+    def _get_rule_parameter_sources(
+        config: "FluffConfig",
+        rule_class: type[BaseRule],
+        generic_rule_config: dict[str, Any],
+        specific_rule_config: Optional[dict[str, Any]],
+    ) -> tuple[RuleParameterSource, ...]:
+        """Describe where each parameter passed to a rule instance came from.
+
+        The merge order matches rule instantiation: generic ``[sqlfluff:rules]``
+        values are applied first, then the rule's own section overrides them.
+        Only parameters which are actually passed are included; the internal
+        ``code`` and ``description`` kwargs are not rule configuration.
+
+        Args:
+            config: The config being used to build the pack.
+            rule_class: The rule class being instantiated.
+            generic_rule_config: The generic rule config values.
+            specific_rule_config: The rule specific config section, if any.
+
+        Returns:
+            A deterministically ordered tuple of parameter sources.
+        """
+        values: dict[str, list[RuleParameterLayer]] = {}
+        rule_ref = rule_class.get_config_ref()
+        for key, value in generic_rule_config.items():
+            values.setdefault(key, []).append(
+                RuleParameterLayer(
+                    key=key,
+                    value=value,
+                    source=config.get_source(key, section="rules"),
+                    inherited=True,
+                )
+            )
+        if specific_rule_config:
+            for key, value in specific_rule_config.items():
+                values.setdefault(key, []).append(
+                    RuleParameterLayer(
+                        key=key,
+                        value=value,
+                        source=config.get_source(key, section=("rules", rule_ref)),
+                        inherited=False,
+                    )
+                )
+        sources: list[RuleParameterSource] = []
+        for key in sorted(values):
+            layers = tuple(values[key])
+            winning = layers[-1]
+            sources.append(
+                RuleParameterSource(
+                    key=key,
+                    value=winning.value,
+                    source=winning.source,
+                    inherited=winning.inherited,
+                    layers=layers,
+                )
+            )
+        return tuple(sources)
 
     def copy(self) -> "RuleSet":
         """Return a copy of self with a separate register."""

@@ -13,7 +13,7 @@ import tempfile
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import NamedTuple, Optional
+from typing import TYPE_CHECKING, NamedTuple, Optional
 
 from sqlfluff.core.errors import (
     CheckTuple,
@@ -29,6 +29,9 @@ from sqlfluff.core.linter.patch import FixPatch, generate_source_patches
 from sqlfluff.core.parser.segments import BaseSegment
 from sqlfluff.core.rules.noqa import IgnoreMask
 from sqlfluff.core.templaters import RawFileSlice, TemplatedFile
+
+if TYPE_CHECKING:  # pragma: no cover
+    from sqlfluff.core.linter.provenance import LintProvenance
 
 # Instantiate the linter logger
 linter_logger: logging.Logger = logging.getLogger("sqlfluff.linter")
@@ -77,6 +80,10 @@ class LintedFile(NamedTuple):
     # The (all, raw) segment counts of the tree, set by parallel workers when
     # they leave out a tree which the main process won't otherwise need.
     segment_counts: Optional[tuple[int, int]] = None
+    # How this file was linted: the dialect and rule selection which actually
+    # ran. None only for results constructed directly by callers which do not
+    # need a report.
+    provenance: Optional["LintProvenance"] = None
 
     def check_tuples(
         self, raise_on_non_linting_violations: bool = True

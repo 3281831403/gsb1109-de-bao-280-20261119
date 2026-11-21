@@ -21,7 +21,14 @@ from doc_utils import (
 )
 
 from sqlfluff.api import info, simple
-from sqlfluff.core import Lexer, Linter, Parser
+from sqlfluff.core import (
+    DialectProvenance,
+    Lexer,
+    Linter,
+    LintProvenance,
+    Parser,
+    RulePackProvenance,
+)
 
 
 def extract_function_info(func: Callable, module_name: str) -> dict[str, Any]:
@@ -472,7 +479,14 @@ def main():
             "module": None,  # Use whitelist instead
             "module_name": "core",
             "description": "Core classes for parsing and linting",
-            "whitelist": {"Linter": Linter, "Lexer": Lexer, "Parser": Parser},
+            "whitelist": {
+                "Linter": Linter,
+                "Lexer": Lexer,
+                "Parser": Parser,
+                "LintProvenance": LintProvenance,
+                "DialectProvenance": DialectProvenance,
+                "RulePackProvenance": RulePackProvenance,
+            },
         },
         {
             "name": "Info",

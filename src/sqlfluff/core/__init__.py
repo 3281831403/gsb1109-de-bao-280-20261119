@@ -19,7 +19,13 @@ from sqlfluff.core.errors import (
 )
 
 # Public classes
-from sqlfluff.core.linter import Linter
+from sqlfluff.core.linter import (
+    DialectProvenance,
+    LintedFile,
+    Linter,
+    LintProvenance,
+    RulePackProvenance,
+)
 from sqlfluff.core.parser import Lexer, Parser
 
 # Timing objects
@@ -30,6 +36,10 @@ __all__ = (
     "Linter",
     "Lexer",
     "Parser",
+    "LintedFile",
+    "LintProvenance",
+    "DialectProvenance",
+    "RulePackProvenance",
     "dialect_selector",
     "dialect_readout",
     "SQLBaseError",

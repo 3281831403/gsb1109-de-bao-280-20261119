@@ -22,6 +22,7 @@ from sqlfluff.core.errors import (
 )
 from sqlfluff.core.formatter import FormatterInterface
 from sqlfluff.core.helpers.file import get_encoding
+from sqlfluff.core.helpers.provenance import ConfigSource
 from sqlfluff.core.helpers.string import curtail_string
 from sqlfluff.core.linter.common import (
     ParsedString,
@@ -39,6 +40,11 @@ from sqlfluff.core.linter.linted_file import (
 )
 from sqlfluff.core.linter.linting_result import LintingResult
 from sqlfluff.core.linter.patch import generate_source_patches, merge_source_patches
+from sqlfluff.core.linter.provenance import (
+    DialectProvenance,
+    LintProvenance,
+    RulePackProvenance,
+)
 from sqlfluff.core.parser import Lexer, Parser
 from sqlfluff.core.parser.segments.base import BaseSegment, SourceFix
 from sqlfluff.core.rules import BaseRule, RulePack, get_ruleset
@@ -877,6 +883,7 @@ class Linter:
             templated_file=templated_file,
             encoding=encoding,
             source_patches=merged_source_patches,
+            provenance=cls._build_provenance(parsed, rule_pack),
         )
 
         # This is the main command line output from linting.
@@ -899,6 +906,46 @@ class Linter:
                 )
 
         return linted_file
+
+    @classmethod
+    def _build_provenance(
+        cls, parsed: ParsedString, rule_pack: RulePack
+    ) -> "LintProvenance":
+        """Build the provenance report for a linted file.
+
+        The report is assembled only from records already held by the parsed
+        config and the rule pack. It does not read the filesystem, so it keeps
+        describing the run it was built for even if files later change.
+
+        Args:
+            parsed: The parsed string, whose config includes any inline
+                directives which were processed before parsing.
+            rule_pack: The rule pack which was actually used to lint.
+
+        Returns:
+            A :class:`LintProvenance` describing the dialect and rules used.
+        """
+        config = parsed.config
+        dialect_name = config.get("dialect")
+        rulepack_provenance = RulePackProvenance.from_rulepack(rule_pack)
+        # Keep the snapshot focused on the dialect and rule selection rather
+        # than the whole config tree. That is all a report needs to explain a
+        # run, and it means the report stays small when pickled.
+        relevant_sources: dict[tuple[str, ...], ConfigSource] = {}
+        dialect_source = config.get_source("dialect", section="core")
+        if dialect_source is not None:
+            relevant_sources[dialect_source.key_path] = dialect_source
+        for source in rulepack_provenance.sources():
+            relevant_sources[source.key_path] = source
+        return LintProvenance(
+            fname=parsed.fname,
+            dialect=DialectProvenance(
+                name=dialect_name if isinstance(dialect_name, str) else None,
+                source=dialect_source,
+            ),
+            rulepack=rulepack_provenance,
+            config_sources=relevant_sources,
+        )
 
     @classmethod
     def allowed_rule_ref_map(
@@ -1125,6 +1172,66 @@ class Linter:
             formatter=self.formatter,
             encoding=encoding,
         )
+
+    def explain_string(
+        self,
+        in_str: str = "",
+        fname: str = "<string input>",
+        config: Optional[FluffConfig] = None,
+        encoding: str = "utf8",
+    ) -> "LintProvenance":
+        """Explain the configuration used to lint a string.
+
+        This runs the same string linting path as :meth:`lint_string` and
+        returns the provenance recorded for that run. No extra filesystem scan
+        is performed; any config file values were read during linting.
+
+        Args:
+            in_str: The SQL string to explain.
+            fname: The filename to use for reporting and for any relative
+                config resolution.
+            config: An optional config to use instead of the linter's own.
+            encoding: The encoding label used for linting.
+
+        Returns:
+            The :class:`LintProvenance` for this string.
+        """
+        linted_file = self.lint_string(
+            in_str=in_str,
+            fname=fname,
+            config=config,
+            encoding=encoding,
+        )
+        assert linted_file.provenance is not None
+        return linted_file.provenance
+
+    def explain_path(
+        self,
+        path: str,
+        ignore_non_existent_files: bool = False,
+        ignore_files: bool = True,
+    ) -> list["LintProvenance"]:
+        """Explain the configuration used to lint a path.
+
+        Args:
+            path: The file or directory to explain.
+            ignore_non_existent_files: Pass through to path discovery.
+            ignore_files: Pass through to path discovery.
+
+        Returns:
+            A list of reports, one per linted file. Discovery order is
+            preserved.
+        """
+        linted_dir = self.lint_path(
+            path,
+            ignore_non_existent_files=ignore_non_existent_files,
+            ignore_files=ignore_files,
+        )
+        return [
+            linted_file.provenance
+            for linted_file in linted_dir.files
+            if linted_file.provenance is not None
+        ]
 
     def lint_string_wrapped(
         self,

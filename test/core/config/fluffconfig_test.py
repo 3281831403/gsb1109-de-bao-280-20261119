@@ -9,6 +9,7 @@ import sqlfluff
 from sqlfluff.core import FluffConfig, Linter
 from sqlfluff.core.dialects import dialect_selector
 from sqlfluff.core.errors import SQLFluffUserError
+from sqlfluff.core.helpers.provenance import ConfigSource
 from sqlfluff.core.templaters import (
     JinjaTemplater,
     PlaceholderTemplater,
@@ -652,3 +653,23 @@ def test_resolve_paths_in_config_skips_jinja_context(tmp_path):
     context = test_config["templater"]["jinja"]["context"]
     assert context["tbl_path"] == "data"
     assert context["is_dir"] is True
+
+
+def test__config__source_tracking_inline_and_copy():
+    """Config values retain their origin, including inline directives."""
+    cfg = FluffConfig(configs={"core": {"dialect": "ansi"}})
+    assert cfg.get_source("dialect", section="core") == ConfigSource(
+        path="<provided config>",
+        section=("core",),
+        key="dialect",
+        kind="provided",
+    )
+    cfg.process_inline_config("-- sqlfluff:dialect:postgres", "f.sql", line=7)
+    source = cfg.get_source("dialect")
+    assert source is not None
+    assert (source.path, source.line, source.kind) == ("f.sql", 7, "inline")
+    # Copies keep their provenance independent of the original.
+    child = cfg.copy()
+    child.process_inline_config("-- sqlfluff:dialect:mysql", "g.sql", line=2)
+    assert cfg.get_source("dialect").path == "f.sql"
+    assert child.get_source("dialect").path == "g.sql"

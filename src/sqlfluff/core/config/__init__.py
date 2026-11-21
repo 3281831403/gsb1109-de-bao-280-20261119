@@ -13,6 +13,7 @@ from sqlfluff.core.config.fluffconfig import FluffConfig
 from sqlfluff.core.config.loader import (
     ConfigLoader,
     load_config_at_path,
+    load_config_at_path_with_sources,
     load_config_file,
     load_config_resource,
     load_config_string,
@@ -47,6 +48,7 @@ def clear_config_caches() -> None:
     """
     load_config_file_as_dict.cache_clear()
     load_config_at_path.cache_clear()
+    load_config_at_path_with_sources.cache_clear()
     load_config_string_as_dict.cache_clear()
     pass
 

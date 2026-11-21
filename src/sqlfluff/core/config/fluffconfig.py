@@ -12,7 +12,10 @@ from typing import TYPE_CHECKING, Any, Optional
 import pluggy
 
 from sqlfluff.core.config.ini import coerce_value
-from sqlfluff.core.config.loader import load_config_string, load_config_up_to_path
+from sqlfluff.core.config.loader import (
+    load_config_string_with_sources,
+    load_config_up_to_path_with_sources,
+)
 from sqlfluff.core.config.validate import validate_config_dict
 from sqlfluff.core.errors import SQLFluffUserError
 from sqlfluff.core.helpers.dict import (
@@ -20,6 +23,15 @@ from sqlfluff.core.helpers.dict import (
     iter_records_from_nested_dict,
     nested_combine,
     records_to_nested_dict,
+)
+from sqlfluff.core.helpers.provenance import (
+    DEFAULT_PATH,
+    OVERRIDE_PATH,
+    PROVIDED_PATH,
+    STRING_PATH,
+    ConfigSource,
+    merge_sources,
+    sources_from_mapping,
 )
 from sqlfluff.core.helpers.string import (
     split_colon_separated_string,
@@ -117,6 +129,9 @@ class FluffConfig:
         # it might only be set in nested .sqlfluff config files, so allow it
         # to be not required.
         require_dialect: bool = True,
+        # Provenance is provided internally by the loader methods. It is not
+        # part of the public constructor contract.
+        _sources: Optional[dict[tuple[str, ...], ConfigSource]] = None,
     ) -> None:
         self._extra_config_path = (
             extra_config_path  # We only store this for child configs
@@ -144,6 +159,30 @@ class FluffConfig:
         empty_overrides: ConfigMappingType = {}
         self._configs = nested_combine(
             defaults, configs or empty_config, overrides or empty_overrides
+        )
+        # Record where each value came from. The default sources are built
+        # from the plugin defaults; provided configs and overrides replace
+        # those values and therefore their sources too. Callers which loaded
+        # config from disk or a string pass a more accurate map, which takes
+        # precedence over the generic labels.
+        default_sources = sources_from_mapping(defaults, DEFAULT_PATH, kind="default")
+        provided_sources = (
+            sources_from_mapping(configs, PROVIDED_PATH, kind="provided")
+            if configs
+            else {}
+        )
+        override_sources = (
+            sources_from_mapping(
+                {"core": overrides["core"]}, OVERRIDE_PATH, kind="override"
+            )
+            if overrides
+            else {}
+        )
+        self._sources = merge_sources(
+            default_sources,
+            provided_sources,
+            _sources or {},
+            override_sources,
         )
         # Some configs require special treatment
         nocolor = self._configs["core"].get("nocolor", None)
@@ -175,6 +214,16 @@ class FluffConfig:
                 self._configs["core"][out_key] = split_comma_separated_string(in_value)
             else:
                 self._configs["core"][out_key] = []
+            # Keep the derived list's source in step with the value it was
+            # derived from. This also runs after inline config is processed.
+            base_source = self._sources.get(("core", in_key))
+            self._sources[("core", out_key)] = ConfigSource(
+                path=base_source.path if base_source else "<default>",
+                section=("core",),
+                key=out_key,
+                line=base_source.line if base_source else None,
+                kind=base_source.kind if base_source else "default",
+            )
 
     def _initialise_dialect(
         self, dialect: Optional[str], require_dialect: bool = True
@@ -290,6 +339,9 @@ class FluffConfig:
 
         config_copy = copy(self)
         config_copy._configs = configs_attribute_copy
+        # Sources are immutable records, so a shallow copy of the mapping is
+        # enough to keep the two configs independent.
+        config_copy._sources = dict(self._sources)
         return config_copy
 
     @classmethod
@@ -321,7 +373,7 @@ class FluffConfig:
         Returns:
             :obj:`FluffConfig`: The loaded config object.
         """
-        configs = load_config_up_to_path(
+        configs, sources = load_config_up_to_path_with_sources(
             path=".",
             extra_config_path=extra_config_path,
             ignore_local_config=ignore_local_config,
@@ -332,6 +384,7 @@ class FluffConfig:
             ignore_local_config=ignore_local_config,
             overrides=overrides,
             require_dialect=require_dialect,
+            _sources=sources,
         )
 
     @classmethod
@@ -355,9 +408,13 @@ class FluffConfig:
         Returns:
             :obj:`FluffConfig`: The loaded config object.
         """
+        configs, sources = load_config_string_with_sources(
+            config_string, source_path=STRING_PATH
+        )
         return cls(
-            configs=load_config_string(config_string),
+            configs=configs,
             overrides=overrides,
+            _sources=sources,
         )
 
     @classmethod
@@ -386,11 +443,19 @@ class FluffConfig:
         will take precedence over any earlier values.
         """
         config_state: ConfigMappingType = {}
-        for config_string in config_strings:
-            config_state = load_config_string(config_string, configs=config_state)
+        sources: dict[tuple[str, ...], ConfigSource] = {}
+        for idx, config_string in enumerate(config_strings):
+            # Each string is a distinct origin. Label them by position so a
+            # report can distinguish them.
+            source_path = f"{STRING_PATH}[{idx}]"
+            config_state, string_sources = load_config_string_with_sources(
+                config_string, configs=config_state, source_path=source_path
+            )
+            sources = merge_sources(sources, string_sources)
         return cls(
             configs=config_state,
             overrides=overrides,
+            _sources=sources,
         )
 
     @classmethod
@@ -433,7 +498,7 @@ class FluffConfig:
         Returns:
             :obj:`FluffConfig`: The loaded config object.
         """
-        configs = load_config_up_to_path(
+        configs, sources = load_config_up_to_path_with_sources(
             path=path,
             extra_config_path=extra_config_path,
             ignore_local_config=ignore_local_config,
@@ -445,6 +510,7 @@ class FluffConfig:
             overrides=overrides,
             plugin_manager=plugin_manager,
             require_dialect=require_dialect,
+            _sources=sources,
         )
 
     @classmethod
@@ -610,6 +676,54 @@ class FluffConfig:
 
         return section_dict.get(val, default)
 
+    def get_source(
+        self, val: str, section: str | Iterable[str] = "core"
+    ) -> Optional[ConfigSource]:
+        """Return the recorded source of a config value.
+
+        Args:
+            val: The config key.
+            section: The section containing the key. A string is treated as a
+                root section; an iterable is treated as a nested section path.
+
+        Returns:
+            The recorded :class:`ConfigSource`, or ``None`` if the value is not
+            present or its origin was not recorded.
+
+        Unlike :meth:`get`, this never guesses a source. Values written after
+        loading, such as the derived ``rule_allowlist``, are reported from an
+        explicit record made when they were derived.
+        """
+        section_tuple: tuple[str, ...]
+        if isinstance(section, str):
+            section_tuple = (section,)
+        else:
+            section_tuple = tuple(section)
+        return self._sources.get(section_tuple + (val,))
+
+    def iter_sources(
+        self, section: Optional[str | Iterable[str]] = None
+    ) -> Iterable[ConfigSource]:
+        """Iterate recorded config sources, optionally restricted to a section.
+
+        Args:
+            section: If provided, only yield sources for keys within that
+                section. Nested subsections are included.
+        """
+        if section is None:
+            prefix: tuple[str, ...] = ()
+        elif isinstance(section, str):
+            prefix = (section,)
+        else:
+            prefix = tuple(section)
+        for key_path, source in sorted(self._sources.items()):
+            if key_path[: len(prefix)] == prefix:
+                yield source
+
+    def _record_source(self, key_path: tuple[str, ...], source: ConfigSource) -> None:
+        """Record the source of a value set internally."""
+        self._sources[key_path] = source
+
     def rust_rules_enabled(self) -> bool:
         """Check whether Rust-native rule detection is enabled.
 
@@ -735,7 +849,9 @@ class FluffConfig:
                 for idnt, key, val in self.iter_vals(cfg=value):
                     yield (idnt + 1, key, val)
 
-    def process_inline_config(self, config_line: str, fname: str) -> None:
+    def process_inline_config(
+        self, config_line: str, fname: str, line: Optional[int] = None
+    ) -> None:
         """Process an inline config command and update self.
 
         Args:
@@ -745,6 +861,8 @@ class FluffConfig:
                 is used purely for logging purposes in the case that an
                 invalid config string is provided so that any error messages
                 can reference the file with the issue.
+            line (int, optional): The 1-based source line the directive was
+                found on. Recorded as part of the config provenance.
 
         >>> cfg = FluffConfig(overrides={"dialect": "ansi"})
         >>> cfg.process_inline_config(
@@ -788,6 +906,17 @@ class FluffConfig:
 
         # Set the value
         self.set_value(config_key, config_value)
+        # Record where it came from. Inline directives are always attributed
+        # to the file being processed, even when the value equals a value
+        # already provided by config files (the directive is still what was
+        # last read).
+        self._sources[tuple(config_key)] = ConfigSource(
+            path=fname,
+            section=tuple(config_key[:-1]),
+            key=config_key[-1],
+            line=line,
+            kind="inline",
+        )
         # If the config is for dialect, initialise the dialect.
         if config_val[0] == ("core", "dialect"):
             dialect_value = config_val[1]
@@ -813,11 +942,11 @@ class FluffConfig:
         'postgres'
         """
         # Scan the raw file for config commands.
-        for raw_line in raw_str.splitlines():
+        for line_no, raw_line in enumerate(raw_str.splitlines(), start=1):
             # With or without a space.
             if raw_line.startswith(("-- sqlfluff", "--sqlfluff")):
                 # Found a in-file config command
-                self.process_inline_config(raw_line, fname)
+                self.process_inline_config(raw_line, fname, line=line_no)
         # Deal with potential list-like inputs.
         self._handle_comma_separated_values()
         # Re-validate: inline config may have changed the rust parser/rules keys.
