@@ -898,6 +898,47 @@ class ExcelCompiler:
             if progress_tracker.done:
                 return results
 
+    def circular_diagnosis(self, output_addrs, iterations=None, tolerance=None):
+        """Calculate outputs and report per-loop convergence diagnostics.
+
+        The workbook's own iteration count and tolerance are used unless
+        overridden.  The calculation is read only: no workbook formula is
+        modified, and the ordinary :meth:`evaluate` values are still
+        available afterwards.
+
+        :param output_addrs: an address or a tuple/list of addresses
+        :param iterations: maximum iterations (defaults to workbook setting)
+        :param tolerance: settle tolerance (defaults to workbook setting)
+        :return: a :class:`pycel.circular.CircularDiagnosis`
+        """
+        if not self.cycles:
+            raise ValueError(
+                'circular_diagnosis() requires iterative calculation '
+                '(construct the ExcelCompiler with cycles enabled)')
+
+        from pycel.circular import run_circular_diagnosis
+
+        iterations = iterations or self.cycles['iterations'] or 10000
+        tolerance = tolerance or self.cycles['tolerance'] or 0.01
+
+        if isinstance(output_addrs, str):
+            raw_outputs = (output_addrs,)
+        else:
+            raw_outputs = tuple(output_addrs)
+
+        outputs = tuple(
+            self._normalize_address(address).address for address in raw_outputs)
+        return run_circular_diagnosis(
+            self, outputs, iterations, tolerance)
+
+    def _normalize_address(self, address):
+        if isinstance(address, str):
+            address = AddressRange.create(address)
+        if not address.has_sheet:
+            address = AddressRange(
+                address, sheet=self.excel.get_active_sheet_name())
+        return address
+
     def _gen_graph(self, seed, recursed=False):
         """Given a starting point (e.g., A6, or A3:B7) on a particular sheet,
         generate a Spreadsheet instance that captures the logic and control

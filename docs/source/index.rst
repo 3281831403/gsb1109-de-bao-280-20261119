@@ -18,6 +18,22 @@ ExcelCompiler
    :members:
 
 
+Circular Reference Diagnosis
+=============================
+
+When a workbook is loaded with iterative calculation enabled,
+:meth:`excelcompiler.ExcelCompiler.circular_diagnosis` runs the same
+iterative calculation as ``evaluate`` and additionally reports the loops
+in the dependency graph, whether each loop is locally stable and fully
+converged, when it settled, and which loops feed each requested summary.
+
+.. autoclass:: circular.CircularDiagnosis
+   :members:
+
+.. autoclass:: circular.LoopReport
+   :members:
+
+
 AddressRange
 =====================
 
