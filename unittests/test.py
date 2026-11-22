@@ -31,6 +31,7 @@ import test_odata2_csdl
 import test_odata2_edmx
 import test_odata2_memds
 import test_odata2_metadata
+import test_odata2_paging
 import test_odata2_server
 import test_odata2_sqlds
 import test_pep8
@@ -77,6 +78,7 @@ all_tests.addTest(test_odata2_csdl.suite())
 all_tests.addTest(test_odata2_edmx.suite())
 all_tests.addTest(test_odata2_memds.suite())
 all_tests.addTest(test_odata2_metadata.suite())
+all_tests.addTest(test_odata2_paging.suite())
 all_tests.addTest(test_odata2_server.suite())
 all_tests.addTest(test_odata2_sqlds.suite())
 all_tests.addTest(test_pep8.suite())

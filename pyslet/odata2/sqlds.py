@@ -1159,17 +1159,19 @@ class SQLCollectionBase(core.EntityCollection):
             else:
                 oname, dir = self.orderNames[i]
             v = self.skiptoken[i]
+            simple_type = self.skiptoken_simple_type(i)
             op = ">" if dir > 0 else "<"
             if oname is None:
                 o_expression = self.sql_expression(expression, params, op)
+                o_expression = self.skiptoken_column_expression(
+                    expression, o_expression, params)
             else:
                 o_expression = oname
             skip_expression.append(
                 "(%s %s %s" %
                 (o_expression,
                  op,
-                 params.add_param(
-                     self.container.prepare_sql_value(v))))
+                 self.skiptoken_param_sql(v, params, simple_type)))
             ket += 1
             i += 1
             if i < len(self.orderNames):
@@ -1177,10 +1179,12 @@ class SQLCollectionBase(core.EntityCollection):
                 if oname is None:
                     # remake the expression
                     o_expression = self.sql_expression(expression, params, '=')
+                    o_expression = self.skiptoken_column_expression(
+                        expression, o_expression, params)
                 skip_expression.append(
                     " OR (%s = %s AND " %
-                    (o_expression, params.add_param(
-                        self.container.prepare_sql_value(v))))
+                    (o_expression,
+                     self.skiptoken_param_sql(v, params, simple_type)))
                 ket += 1
                 continue
             else:
@@ -1234,12 +1238,100 @@ class SQLCollectionBase(core.EntityCollection):
                 The :py:class:`SQLParams` object to add parameters to."""
         if self.orderNames:
             orderby = []
-            for expression, direction in self.orderNames:
+            for index, (expression, direction) in enumerate(self.orderNames):
+                sort_expression = self.orderby_sort_expression(
+                    index, expression, direction)
                 orderby.append(
-                    "%s %s" % (expression, "DESC" if direction < 0 else "ASC"))
+                    "%s %s" % (sort_expression,
+                               "DESC" if direction < 0 else "ASC"))
             return ' ORDER BY ' + ", ".join(orderby) + ' '
         else:
             return ''
+
+    def expression_simple_type(self, expression):
+        """Best-effort lookup of the EDM SimpleType of an expression.
+
+        Returns the :class:`~pyslet.odata2.csdl.SimpleType` code produced
+        by *expression* or None if the result type cannot be determined
+        (for example, a navigation property or an unrecognised
+        expression).  Data-source specific subclasses use this to apply
+        type-aware conversions when generating SQL."""
+        if isinstance(expression, core.PropertyExpression):
+            try:
+                p = self.entity_set.entityType[expression.name]
+            except KeyError:
+                return None
+            if isinstance(p, edm.Property):
+                return p.simpleTypeCode
+            return None
+        elif isinstance(expression, core.LiteralExpression):
+            return expression.value.type_code
+        elif (isinstance(expression, core.BinaryExpression) and
+                expression.operator == core.Operator.member):
+            # walk a complex-property path, e.g. Address/City
+            context_def = self.entity_set.entityType
+            for name in self._calculate_member_field_name(expression):
+                try:
+                    p = context_def[name]
+                except KeyError:
+                    return None
+                if isinstance(p, edm.Property):
+                    if p.complexType is not None:
+                        context_def = p.complexType
+                    else:
+                        return p.simpleTypeCode
+                else:
+                    return None
+        return None
+
+    def orderby_sort_expression(self, order_index, name, direction):
+        """Hook for wrapping an order expression in the ORDER BY clause.
+
+        *order_index* is the zero-based index of the orderby rule or
+        None for the implicit key ordering appended to every ordered
+        query.  *name* is the column or alias expression used to order
+        the results and *direction* is 1 for ascending or -1 for
+        descending.
+
+        The default implementation returns *name* unchanged.
+        Subclasses may wrap the expression to implement type-specific
+        ordering, for example to order decimals numerically rather than
+        as stored text.  The selected column aliases always retain the
+        original stored values so they can be read back verbatim and
+        used to build skiptokens."""
+        return name
+
+    def skiptoken_column_expression(self, expression, sql_expression, params):
+        """Hook for converting an order expression in a skiptoken predicate.
+
+        The default implementation returns *sql_expression* unchanged."""
+        return sql_expression
+
+    def skiptoken_param_sql(self, value, params, simple_type=None):
+        """Hook for converting a skiptoken value to a SQL parameter.
+
+        The default implementation binds the value as a regular
+        parameter.  Subclasses may wrap the parameter so that it is
+        compared using the same semantics as the matching order
+        expression.  *simple_type* is the declared type of the order
+        expression or key column the token value belongs to."""
+        return params.add_param(self.container.prepare_sql_value(value))
+
+    def skiptoken_simple_type(self, index):
+        """Returns the SimpleType of the order/key column at *index*.
+
+        Indices below the number of orderby rules resolve against those
+        rules; later indices resolve against the entity set's key
+        properties.  Returns None if the type cannot be determined."""
+        if self.orderby is not None and index < len(self.orderby):
+            return self.expression_simple_type(self.orderby[index][0])
+        key_index = index - (
+            0 if self.orderby is None else len(self.orderby))
+        key_name = self.entity_set.keys[key_index]
+        p = self.entity_set.entityType[key_name]
+        if isinstance(p, edm.Property):
+            return p.simpleTypeCode
+        return None
 
     def orderby_cols(self, column_names, params, force_order=False):
         """A utility to add the column names and aliases for the ordering.
@@ -1259,6 +1351,9 @@ class SQLCollectionBase(core.EntityCollection):
                 oname, odir = self.orderNames[oname_index]
                 oname_index += 1
                 sql_expression = self.sql_expression(expression, params)
+                # the alias always carries the original stored value so
+                # it can be read back and used to build a skiptoken;
+                # type-specific ordering is applied in orderby_clause
                 column_names.append("%s AS %s" % (sql_expression, oname))
         if self.orderby is not None or force_order:
             # add the remaining names (which are just the keys)
@@ -5390,6 +5485,54 @@ class SQLiteEntityContainer(SQLEntityContainer):
         """Overridden to return :py:class:`SQLiteReverseKeyCollection`"""
         return SQLiteReverseKeyCollection
 
+    #: name of the custom collation used to order and compare Edm.Decimal
+    #: values as exact numbers rather than as their stored text forms
+    decimal_collation = "PYDECIMAL"
+
+    #: name of the custom SQL function returning the absolute instant
+    #: (unix time) of a stored Edm.DateTimeOffset value
+    timepoint_function = "PYTIMEPOINT"
+
+    @staticmethod
+    def _decimal_collation(value_a, value_b):
+        """Collation function comparing stored decimal text exactly.
+
+        SQLite stores Edm.Decimal values as text.  The default collation
+        would sort values lexicographically which, for example, puts
+        '10.01' before '9.99'.  This collation compares the numeric
+        values instead so distinct decimals never collapse together,
+        even when they round to the same floating point value."""
+        if value_a is None or value_b is None:
+            # NULL handling is performed by SQLite itself; treat any
+            # unexpected NULL arguments as incomparable
+            return -1 if value_b is not None else (
+                1 if value_a is not None else 0)
+        decimal_a = decimal.Decimal(value_a)
+        decimal_b = decimal.Decimal(value_b)
+        if decimal_a < decimal_b:
+            return -1
+        elif decimal_a > decimal_b:
+            return 1
+        else:
+            return 0
+
+    @classmethod
+    def _timepoint_value(cls, value):
+        """Returns the absolute instant (unix time) of a stored value.
+
+        Edm.DateTimeOffset values are stored as ISO 8601 strings which
+        may carry different zone offsets.  Ordering the stored strings
+        orders by clock face, not by the instant they represent, so we
+        convert through :class:`iso.TimePoint` and return the unix time.
+        Returns None for NULL or unparseable values."""
+        if value is None:
+            return None
+        try:
+            timepoint = iso.TimePoint.from_str(value, tdesignators="T ")
+            return timepoint.get_unixtime()
+        except (ValueError, iso.DateTimeError):
+            return None
+
     def open(self):
         """Calls the underlying connect method.
 
@@ -5399,14 +5542,23 @@ class SQLiteEntityContainer(SQLEntityContainer):
 
         Other connection arguments are not currently supported, you can
         derive a more complex implementation by overriding this method
-        and (optionally) the __init__ method to pass in values for ."""
+        and (optionally) the __init__ method to pass in values for .
+
+        The connection is configured with the custom decimal collation
+        and time-point function used to implement exact Edm.Decimal and
+        absolute-instant Edm.DateTimeOffset semantics."""
         if self.sqlite_memdbc is not None:
-            return self.sqlite_memdbc
-        dbc = self.dbapi.connect(str(self.file_path), check_same_thread=False,
-                                 **self.sqlite_options)
+            dbc = self.sqlite_memdbc
+        else:
+            dbc = self.dbapi.connect(str(self.file_path),
+                                     check_same_thread=False,
+                                     **self.sqlite_options)
         c = dbc.cursor()
         c.execute("PRAGMA foreign_keys = ON")
         c.close()
+        dbc.create_collation(self.decimal_collation, self._decimal_collation)
+        dbc.create_function(self.timepoint_function, 1,
+                            self._timepoint_value)
         return dbc
 
     def break_connection(self, connection):
@@ -5567,6 +5719,82 @@ class SQLiteEntityCollectionBase(SQLCollectionBase):
 
     DEFAULT_VALUE = False
     """SQLite does not support setting a value =DEFAULT"""
+
+    #: binary operators that compare two values and therefore require
+    #: type-aware operand handling for decimals and time-points
+    comparison_operators = frozenset((
+        core.Operator.lt, core.Operator.gt, core.Operator.le,
+        core.Operator.ge, core.Operator.eq, core.Operator.ne))
+
+    def _wrap_order_expression(self, sql_expression, simple_type):
+        """Wraps a column/alias expression with type-aware semantics."""
+        if simple_type == edm.SimpleType.Decimal:
+            return "(%s COLLATE %s)" % (
+                sql_expression, self.container.decimal_collation)
+        elif simple_type == edm.SimpleType.DateTimeOffset:
+            return "%s(%s)" % (
+                self.container.timepoint_function, sql_expression)
+        return sql_expression
+
+    def orderby_sort_expression(self, order_index, name, direction):
+        """Orders decimals numerically and time-points by absolute instant.
+
+        The selected aliases retain their original stored values; only
+        the ORDER BY expression is wrapped so ordering matches the
+        in-memory provider's semantics."""
+        simple_type = self.skiptoken_simple_type(order_index)
+        return self._wrap_order_expression(name, simple_type)
+
+    def skiptoken_column_expression(self, expression, sql_expression, params):
+        """Applies the same type-aware wrapping used by ORDER BY."""
+        simple_type = self.expression_simple_type(expression)
+        return self._wrap_order_expression(sql_expression, simple_type)
+
+    def skiptoken_param_sql(self, value, params, simple_type=None):
+        """Wraps skiptoken parameters to match the order expression.
+
+        The token carries the verbatim stored representation which may
+        be typed as a string when read back, so the wrapping is driven
+        by the declared order/key type rather than the token value's
+        own type."""
+        param = params.add_param(self.container.prepare_sql_value(value))
+        return self._wrap_order_expression(param, simple_type)
+
+    def _comparison_operand_sql(self, operand, params, simple_type):
+        """Converts one operand of a type-aware comparison."""
+        direct = isinstance(
+            operand, (core.PropertyExpression, core.LiteralExpression)) or (
+            isinstance(operand, core.BinaryExpression) and
+            operand.operator == core.Operator.member)
+        sql_expression = self.sql_expression(operand, params, ',')
+        if direct:
+            return self._wrap_order_expression(sql_expression, simple_type)
+        return sql_expression
+
+    def sql_expression_generic_binary(
+            self, expression, params, context, operator):
+        """Converts binary expressions, applying exact decimal and
+        absolute-instant comparison semantics."""
+        if expression.operator in self.comparison_operators:
+            left_type = self.expression_simple_type(expression.operands[0])
+            right_type = self.expression_simple_type(expression.operands[1])
+            if edm.SimpleType.Decimal in (left_type, right_type):
+                simple_type = edm.SimpleType.Decimal
+            elif edm.SimpleType.DateTimeOffset in (left_type, right_type):
+                simple_type = edm.SimpleType.DateTimeOffset
+            else:
+                simple_type = None
+            if simple_type is not None:
+                query = "%s %s %s" % (
+                    self._comparison_operand_sql(
+                        expression.operands[0], params, simple_type),
+                    operator,
+                    self._comparison_operand_sql(
+                        expression.operands[1], params, simple_type))
+                return self.sql_bracket(query, context, operator)
+        return super(SQLiteEntityCollectionBase, self). \
+            sql_expression_generic_binary(expression, params, context,
+                                          operator)
 
     def sql_expression_substring(self, expression, params, context):
         """Converts the substring method

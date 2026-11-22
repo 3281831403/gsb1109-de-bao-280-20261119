@@ -409,6 +409,83 @@ class EntityCollection(odata.EntityCollection):
         super(EntityCollection, self).__init__(**kwargs)
         self.entity_store = entity_store
 
+    def _selected_names(self):
+        """Returns the set of property names selected for this collection.
+
+        Returns None when no select rule is in effect (everything is
+        selected)."""
+        if self.select is None:
+            return None
+        names = set(self.entity_set.keys)
+        if '*' in self.select:
+            names.update(self.entity_set.entityType.data_keys())
+        else:
+            names.update(self.select.keys())
+        return names
+
+    @staticmethod
+    def _expression_root_names(expression):
+        """Collects the root data-property names referenced by an
+        expression, descending through member and nested expressions."""
+        names = []
+        if isinstance(expression, odata.PropertyExpression):
+            names.append(expression.name)
+        else:
+            for operand in getattr(expression, 'operands', ()):
+                names.extend(
+                    EntityCollection._expression_root_names(operand))
+        return names
+
+    def _references_unselected(self, expression, selected_names):
+        if selected_names is None or expression is None:
+            return False
+        for name in self._expression_root_names(expression):
+            if name not in selected_names:
+                return True
+        return False
+
+    def _load_complete_entity(self, key):
+        """Re-reads an entity with all of its properties populated.
+
+        Filter and orderby expressions may reference properties that the
+        caller did not include in the current select rule.  The stored
+        tuple always contains the complete entity so we can evaluate
+        those expressions against a full copy without affecting the
+        projection applied to the results."""
+        return self.entity_store.read_entity(key, select=None)
+
+    def check_filter(self, entity):
+        """Evaluates the filter against a complete entity when needed.
+
+        A filter may reference properties excluded by the select rule;
+        those properties are NULL on the projected entity so we evaluate
+        against a fully populated copy instead."""
+        if self.filter is None:
+            return True
+        selected_names = self._selected_names()
+        if self._references_unselected(self.filter, selected_names):
+            full_entity = self._load_complete_entity(entity.key())
+            if full_entity is None:
+                return False
+            entity = full_entity
+        return super(EntityCollection, self).check_filter(entity)
+
+    def calculate_order_key(self, entity, order_object):
+        """Evaluates an order rule, tolerating hidden fields and NULLs.
+
+        Order rules may reference properties excluded by the select
+        rule, in which case the rule is evaluated against a fully
+        populated copy.  NULL values sort first in ascending order and
+        last in descending order (the same convention SQLite uses)."""
+        selected_names = self._selected_names()
+        if self._references_unselected(order_object, selected_names):
+            full_entity = self._load_complete_entity(entity.key())
+            if full_entity is not None:
+                entity = full_entity
+        value = order_object.evaluate(entity).value
+        return (value is not None,
+                value if value is not None else 0)
+
     def new_entity(self):
         """Returns an OData aware instance"""
         e = Entity(self.entity_set, self.entity_store)

@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<edmx:Edmx Version="1.0" xmlns:edmx="http://schemas.microsoft.com/ado/2007/06/edmx"
+    xmlns:m="http://schemas.microsoft.com/ado/2007/08/dataservices/metadata">
+    <edmx:DataServices m:DataServiceVersion="1.0">
+        <Schema Namespace="PagingModel"
+            xmlns="http://schemas.microsoft.com/ado/2008/09/edm">
+            <EntityContainer Name="PagingContainer" m:IsDefaultEntityContainer="true">
+                <EntitySet Name="Products" EntityType="PagingModel.Product"/>
+            </EntityContainer>
+            <EntityType Name="Product">
+                <Key>
+                    <PropertyRef Name="ProductKey"/>
+                </Key>
+                <Property Name="ProductKey" Type="Edm.String" Nullable="false" MaxLength="16"/>
+                <Property Name="Amount" Type="Edm.Decimal" Nullable="true"/>
+                <Property Name="ValidAt" Type="Edm.DateTimeOffset" Nullable="false" Precision="6"/>
+                <Property Name="Note" Type="Edm.String" Nullable="true" MaxLength="64"/>
+            </EntityType>
+        </Schema>
+    </edmx:DataServices>
+</edmx:Edmx>
