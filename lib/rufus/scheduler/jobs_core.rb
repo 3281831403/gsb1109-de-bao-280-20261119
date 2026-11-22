@@ -335,6 +335,11 @@ class Rufus::Scheduler::Job
 
           begin
 
+            if job.is_a?(Rufus::Scheduler::ScheduleGroup::Delivery)
+              job.run_before_claim
+              next unless job.group.claimable?(job)
+            end
+
             (job.opts[:mutex] || []).reduce(
               lambda { job.trigger_now(time) }
             ) do |b, m|

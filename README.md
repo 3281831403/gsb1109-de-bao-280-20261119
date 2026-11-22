@@ -283,6 +283,80 @@ scheduler.repeat '* * * * *' do; end.class
 
 (Yes, no combination here gives back an IntervalJob).
 
+## schedule groups
+
+A schedule group binds a cron rule and a set of source parameters into one
+versioned unit. The pair is replaced as a whole, which is handy for collection
+jobs that must never mix the rule of one window with the partition of another.
+
+```ruby
+group = scheduler.schedule_group(
+  :nightly,
+  '0 2 * * * UTC',
+  :params => { :source => 's3://old', :partition => 'p0' }) do |job|
+
+  # job.version, job.params, job.window are those of the admission
+  collect(job.params, job.window)
+end
+```
+
+`#schedule_group` returns a `Rufus::Scheduler::ScheduleGroup`. It does not
+replace the standalone `#cron`, `#every` or `#at` methods, which keep working
+as before.
+
+### Scheduler#replace_schedule_group(name, cron:, params:)
+
+```ruby
+scheduler.replace_schedule_group(
+  :nightly,
+  :cron => '0 3 * * * UTC',
+  :params => { :source => 's3://new', :partition => 'p1' })
+```
+
+The new cron line is parsed first. When it is invalid, an `ArgumentError` is
+raised and the group keeps its previous version, cron and params: the old
+rhythm is not interrupted. A successful replacement bumps the version and
+swaps both the cron rule and the params at once.
+
+### admission
+
+A delivery is admitted when a worker is about to invoke the block. Admission
+takes the group gate and decides the whole parameter set:
+
+* a delivery already admitted keeps the version and params it started with,
+  even when a swap happens while it runs, and its completion is recorded
+  against that version;
+* a delivery still queued (or claimed but not admitted) is re-bound to the new
+  version and the new params when the new rule still covers its window, or
+  cancelled when it does not;
+* only one execution is admitted per window, so a boundary window covered by
+  both the old and the new rule produces a single valid execution.
+
+The worker claim and the swap race freely. Whichever takes the gate first
+decides: if the worker is admitted first, the old params are used; if the swap
+lands first, the queued delivery runs with the new params.
+
+### Scheduler#attribution_schedule_group(name, window) / #report_schedule_group(name, window=nil)
+
+`#attribution_schedule_group` returns the version that owns the window's valid
+execution, along with the params and the state (`:queued`, `:claimed`,
+`:admitted`, `:cancelled`, `:superseded` or `:unknown`).
+
+`#report_schedule_group` returns the group version, cron, params, the next
+armed window, the pending deliveries, the admissions, the cancellations (with
+their queue position and whether they had already been claimed) and the
+completions. A late completion of an old version does not alter the
+attribution or the schedule of the next new-version window.
+
+### deterministic interleaving
+
+`ScheduleGroup#before_claim` and `#before_admission` register blocks called by
+the worker at those points. They make it possible to reproduce a swap between
+the enqueue and the claim, or between the claim and the admission, in tests.
+
+A group's windows are ticked by the scheduler loop; a group does not consume
+a work thread to schedule its next window.
+
 ### schedule blocks arguments (job, time)
 
 A schedule block may be given 0, 1 or 2 arguments.

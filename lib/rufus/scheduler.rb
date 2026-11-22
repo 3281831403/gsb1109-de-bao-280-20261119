@@ -18,6 +18,7 @@ class Rufus::Scheduler
   require 'rufus/scheduler/jobs_one_time'
   require 'rufus/scheduler/jobs_repeat'
   require 'rufus/scheduler/job_array'
+  require 'rufus/scheduler/schedule_group'
   require 'rufus/scheduler/locks'
 
   #
@@ -68,6 +69,9 @@ class Rufus::Scheduler
     @discard_past = opts.has_key?(:discard_past) ? opts[:discard_past] : true
 
     @mutexes = {}
+
+    @schedule_groups = {}
+    @schedule_groups_mutex = Mutex.new
 
     @work_queue = Queue.new
     @join_queue = Queue.new
@@ -265,6 +269,94 @@ class Rufus::Scheduler
     fail ArgumentError.new("no job found with id '#{job_id}'") unless job
 
     job.unschedule if job
+  end
+
+  #--
+  # schedule group methods
+  #++
+
+  #
+  # Creates a schedule group: a cron rule and a set of source parameters that
+  # are swapped together. Returns the ScheduleGroup.
+  #
+  #   group = scheduler.schedule_group(
+  #     :nightly, '0 2 * * *', :params => { :partition => 'p1' }) do |job, time|
+  #     ...
+  #   end
+  #
+  def schedule_group(name, cronline, opts={}, &block)
+
+    fail NotRunningError.new(
+      'cannot schedule, scheduler is down or shutting down'
+    ) if @started_at.nil?
+
+    cronline, opts = nil, cronline if cronline.is_a?(Hash)
+    opts = opts.dup
+
+    cron = opts[:cron] || opts[:_t] ||
+      Rufus::Scheduler.parse_cron(cronline, :no_error => false)
+
+    handler =
+      opts[:handler] || opts[:callable] || block ||
+      fail(ArgumentError.new('missing block or callable to schedule'))
+
+    params = opts[:params] || opts[:source] || opts[:parameters] || {}
+
+    group = ScheduleGroup.new(
+      self, name, cronline, cron, params, handler)
+
+    @schedule_groups_mutex.synchronize { @schedule_groups[name] = group }
+
+    group
+  end
+
+  #
+  # Returns the schedule group registered under the given name.
+  #
+  def get_schedule_group(name)
+
+    @schedule_groups_mutex.synchronize { @schedule_groups[name] }
+  end
+  alias schedule_group_get get_schedule_group
+
+  #
+  # Replaces the cron rule and the parameters of the named group as one unit.
+  # An invalid cron line raises and leaves the group as it was.
+  #
+  def replace_schedule_group(name, opts={})
+
+    group =
+      get_schedule_group(name) ||
+      fail(ArgumentError.new("no schedule group named #{name.inspect}"))
+
+    group.replace(opts)
+  end
+  alias update_schedule_group replace_schedule_group
+
+  #
+  # Returns the configured groups (a copy of the name => group Hash).
+  #
+  def schedule_groups
+
+    @schedule_groups_mutex.synchronize { @schedule_groups.dup }
+  end
+
+  def attribution_schedule_group(name, window)
+
+    group =
+      get_schedule_group(name) ||
+      fail(ArgumentError.new("no schedule group named #{name.inspect}"))
+
+    group.attribution(window)
+  end
+
+  def report_schedule_group(name, window=nil)
+
+    group =
+      get_schedule_group(name) ||
+      fail(ArgumentError.new("no schedule group named #{name.inspect}"))
+
+    group.report(window)
   end
 
   #--
@@ -521,6 +613,7 @@ class Rufus::Scheduler
       end
 
     @jobs.unschedule_all
+    shutdown_schedule_groups
 
     if opts[:wait] || opts[:join]
       join_shutdown(opts)
@@ -638,6 +731,7 @@ class Rufus::Scheduler
 
             unschedule_jobs
             trigger_jobs unless @paused_at
+            trigger_schedule_groups unless @paused_at
             timeout_jobs
 
             sleep(@frequency)
@@ -661,6 +755,23 @@ class Rufus::Scheduler
   def unschedule_jobs
 
     @jobs.delete_unscheduled
+  end
+
+  #
+  # Ticks the schedule groups. Called from the scheduler loop.
+  #
+  def trigger_schedule_groups(now=EoTime.now)
+
+    groups = @schedule_groups_mutex.synchronize { @schedule_groups.values }
+
+    groups.each { |group| group.tick_due(now) }
+  end
+
+  def shutdown_schedule_groups
+
+    groups = @schedule_groups_mutex.synchronize { @schedule_groups.values }
+
+    groups.each { |group| group.shutdown }
   end
 
   def trigger_jobs
