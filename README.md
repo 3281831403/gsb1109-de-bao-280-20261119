@@ -433,9 +433,52 @@ To prevent overlap, one can set `overlap: false`. Such a job will not trigger if
 
 The `:overlap` option is considered before the `:mutex` option when the scheduler is reviewing jobs for triggering.
 
+### source: name / group: name
+
+Jobs sharing a source name share a concurrency permit. The permit is held from
+the moment the job starts until it finishes, whether it succeeds or raises.
+
+```ruby
+scheduler.every '10s', source: 'fileserver-1' do
+  # ...
+end
+
+scheduler.every '15s', group: 'fileserver-1' do
+  # different job id, same source
+end
+```
+
+Different job ids may belong to the same source. A job without `:source` /
+`:group` is not gated.
+
+By default a source allows one job at a time. Set `source_limit:` on the job or
+`scheduler.source_limits` at construction time for a different value:
+
+```ruby
+scheduler = Rufus::Scheduler.new(
+  max_work_threads: 2,
+  source_limits: { 'fileserver-1' => 1, 'fileserver-2' => 2 })
+
+scheduler.every '10s', source: 'fileserver-1', source_limit: 1 do
+  # ...
+end
+```
+
+A job waiting for a source permit stays in the scheduler, not in a work thread.
+This keeps a blocked source from consuming worker capacity another source could
+use. Waiting jobs do not count against `:max_work_threads`; only executions that
+really start do.
+
+Within a source, the earliest still-valid waiting execution is dispatched first.
+A cancelled waiting execution is removed without running and without holding the
+permit. `:overlap => false` remains per job id.
+
 ### mutex: mutex_instance / mutex_name / array of mutexes
 
 When a job with a mutex triggers, the job's block is executed with the mutex around it, preventing other jobs with the same mutex from entering (it makes the other jobs wait until it exits the mutex).
+
+Jobs waiting on a named mutex wait in the scheduler, not in a work thread. An
+array of mutex names acquires one scheduler-side permit per name.
 
 This is different from `overlap: false`, which is, first, limited to instances of the same job, and, second, doesn't make the incoming job instance block/wait but give up.
 
@@ -1139,6 +1182,36 @@ Lists the work threads associated with the scheduler. The query option defaults 
 
 Note that the main schedule thread will be returned if it is currently running a Job (ie one of those `blocking: true` jobs).
 
+### Scheduler#source_stats
+
+Returns one Hash per source / group, with the configured `:limit`, the number of
+reserved and running executions, the current `:in_flight` count, and the observed
+inside-source `:peak`.
+
+```ruby
+scheduler.source_stats
+  # => [ { name: 'fileserver-1', limit: 1, reserved: 0, running: 1,
+  #        in_flight: 1, peak: 1 }, ... ]
+```
+
+### Scheduler#executions_snapshot / Job#executions
+
+`Job#executions` returns the execution records for a job. Each record contains
+the job id, source, sequence, state, and real start and finish times. Retained
+states are `:pending`, `:assigned`, `:running`, and `:finished`. A waiting
+execution that is cancelled is dropped without running and does not appear in
+`Job#executions`.
+
+```ruby
+job.executions
+  # => [ { job_id: 'every_...', source: 'fileserver-1', sequence: 3,
+  #        state: :finished, started_at: 123.4, finished_at: 124.1,
+  #        started: 2026-11-22 07:35:47 +0800,
+  #        finished: 2026-11-22 07:35:48 +0800, error: nil } ]
+```
+
+`scheduler.executions_snapshot` returns the currently in-flight records.
+
 ### Scheduler#scheduled?(job_or_job_id)
 
 Returns true if the arg is a currently scheduled job (see Job#scheduled?).
@@ -1391,6 +1464,19 @@ It's OK to increase the :max_work_threads of a running scheduler.
 
 ```ruby
 scheduler.max_work_threads += 10
+```
+
+The limit counts executions that really start. Jobs waiting for a source / group
+permit or a named mutex stay in the scheduler and do not occupy a work thread.
+
+### :source_limits
+
+Sets the default or per-source concurrency limit. A source defaults to one
+concurrent execution. Accepts `{ 'source-name' => limit }` and a `:default` key.
+
+```ruby
+scheduler = Rufus::Scheduler.new(
+  source_limits: { default: 2, 'fileserver-1' => 1 })
 ```
 
 

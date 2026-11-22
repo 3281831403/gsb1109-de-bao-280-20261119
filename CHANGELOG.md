@@ -2,6 +2,17 @@
 # CHANGELOG.md
 
 
+### rufus-scheduler 3.9.3 - not yet released
+
+* Add `source:` / `group:` job option and `source_limits:` scheduler option
+* Wait for source permits in the scheduler, not in work threads, so a blocked
+  source does not consume worker capacity
+* Release source permits on error and cancellation
+* Record execution start/finish order via `Job#executions` and
+  `Scheduler#executions_snapshot`
+* Named mutexes now wait in the scheduler rather than in work threads
+
+
 ### rufus-scheduler 3.9.2 - released 2024-09-04
 
 * For fugit >= 1.11.1

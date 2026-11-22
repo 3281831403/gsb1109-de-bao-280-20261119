@@ -19,6 +19,7 @@ class Rufus::Scheduler::Job
   attr_reader :count
   attr_reader :last_work_time
   attr_reader :mean_work_time
+  attr_reader :source
 
   attr_accessor :name
 
@@ -74,6 +75,14 @@ class Rufus::Scheduler::Job
 
     @id = determine_id
     @name = opts[:name] || opts[:n]
+
+    @source = nil
+    Rufus::Scheduler::SOURCE_OPTIONS.each do |k|
+      v = opts[k]
+      break @source = v if v
+    end
+
+    @source = @source.to_s if @source && ! @source.is_a?(String)
 
     fail(
       ArgumentError, 'missing block or callable to schedule', caller[2..-1]
@@ -140,6 +149,8 @@ class Rufus::Scheduler::Job
   def unschedule
 
     @unscheduled_at = EoTime.now
+
+    @scheduler.cancel_pending_for(self)
   end
 
   def threads
@@ -207,6 +218,26 @@ class Rufus::Scheduler::Job
     do_call(EoTime.now, do_rescue)
   end
 
+  def executions
+
+    @scheduler.executions_for(self)
+  end
+
+  def run_scheduled(time)
+
+    trigger_now(time)
+  end
+
+  def run_execution(execution)
+
+    trigger_now(execution.time, execution)
+
+  rescue StandardError => se
+
+    execution.record_error(se)
+    raise
+  end
+
   protected
 
   def callback(meth, time)
@@ -256,23 +287,32 @@ class Rufus::Scheduler::Job
 
     return if (
       opts[:overlap] == false &&
-      running?
+      (running? || @scheduler.job_waiting?(self))
     )
     return if (
       callback(:confirm_lock, time) &&
       callback(:on_pre_trigger, time)
     ) == false
 
-    @count += 1
-
     if opts[:blocking]
+      @count += 1
       trigger_now(time)
+    elsif gated?
+      @count += 1 if @scheduler.enqueue_execution(self, time)
     else
+      @count += 1
       trigger_queue(time)
     end
   end
 
-  def trigger_now(time)
+  def gated?
+
+    !! @source ||
+      !! @opts[:mutex] ||
+      Rufus::Scheduler::SOURCE_LIMIT_VALUE_OPTIONS.any? { |k| @opts[k] }
+  end
+
+  def trigger_now(time, execution=nil)
 
     ct = Thread.current
 
@@ -309,69 +349,9 @@ class Rufus::Scheduler::Job
     callback(:on_post_trigger, time)
   end
 
-  def start_work_thread
-
-    thread =
-      Thread.new do
-
-        ct = Thread.current
-
-        ct[:rufus_scheduler_job] = true
-          # indicates that the thread is going to be assigned immediately
-
-        ct[@scheduler.thread_key] = true
-        ct[:rufus_scheduler_work_thread] = true
-
-        loop do
-
-          break if @scheduler.started_at == nil
-
-          job, time = @scheduler.work_queue.pop
-
-          break if job == :shutdown
-          break if @scheduler.started_at == nil
-
-          next if job.unscheduled_at
-
-          begin
-
-            (job.opts[:mutex] || []).reduce(
-              lambda { job.trigger_now(time) }
-            ) do |b, m|
-              lambda { mutex(m).synchronize { b.call } }
-            end.call
-
-          rescue KillSignal
-
-            # simply go on looping
-          end
-        end
-      end
-
-    thread[@scheduler.thread_key] = true
-    thread[:rufus_scheduler_work_thread] = true
-      #
-      # same as above (in the thead block),
-      # but since it has to be done as quickly as possible.
-      # So, whoever is running first (scheduler thread vs job thread)
-      # sets this information
-
-    thread
-  end
-
   def trigger_queue(time)
 
-    threads = @scheduler.work_threads
-
-    vac = threads.select { |t| t[:rufus_scheduler_job] == nil }.size
-    que = @scheduler.work_queue.size
-
-    cur = threads.size
-    max = @scheduler.max_work_threads
-
-    start_work_thread if vac - que < 1 && cur < max
-
-    @scheduler.work_queue << [ self, time ]
+    @scheduler.enqueue_plain_job(self, time)
   end
 
   # Scheduler level < Job level < this resume()'s level

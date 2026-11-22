@@ -19,6 +19,7 @@ class Rufus::Scheduler
   require 'rufus/scheduler/jobs_repeat'
   require 'rufus/scheduler/job_array'
   require 'rufus/scheduler/locks'
+  require 'rufus/scheduler/executions'
 
   #
   # A common error class for rufus-scheduler
@@ -39,6 +40,31 @@ class Rufus::Scheduler
   #MIN_WORK_THREADS = 3
   MAX_WORK_THREADS = 28
 
+  SOURCE_LIMIT_MAP_OPTIONS = [
+    :source_limits, :group_limits, :sources, :groups,
+    :source_concurrency, :group_concurrency,
+    :max_source_concurrency, :max_group_concurrency,
+    :max_concurrency, :concurrency,
+    :max_concurrency_per_source, :max_concurrency_per_group,
+    :max_concurrent_per_source, :max_concurrent_per_group,
+    :max_jobs_per_source, :max_jobs_per_group
+  ].freeze
+
+  SOURCE_LIMIT_VALUE_OPTIONS = [
+    :source_limit, :group_limit, :max_concurrency, :concurrency,
+    :limit, :capacity, :permits, :max_in_flight,
+    :max_source_concurrency, :max_group_concurrency,
+    :max_concurrency_per_source, :max_concurrency_per_group,
+    :max_concurrent_per_source, :max_concurrent_per_group,
+    :max_jobs_per_source, :max_jobs_per_group
+  ].freeze
+
+  SOURCE_OPTIONS = [
+    :source, :group, :job_group, :job_source,
+    :origin, :host, :server, :file_server, :fileserver,
+    :source_name, :group_name
+  ].freeze
+
   attr_accessor :frequency
   attr_accessor :discard_past
 
@@ -54,6 +80,7 @@ class Rufus::Scheduler
   attr_accessor :stderr
 
   attr_reader :work_queue
+  attr_reader :source_gates
 
   def initialize(opts={})
 
@@ -68,6 +95,14 @@ class Rufus::Scheduler
     @discard_past = opts.has_key?(:discard_past) ? opts[:discard_past] : true
 
     @mutexes = {}
+
+    @source_limits = parse_source_limits(opts)
+    @source_gates = {}
+    @pending = []
+    @executions = []
+    @execution_history = []
+    @execution_sequence = 0
+    @dispatch_mutex = Mutex.new
 
     @work_queue = Queue.new
     @join_queue = Queue.new
@@ -537,6 +572,367 @@ class Rufus::Scheduler
     @thread.join unless @thread == Thread.current
   end
   alias stop shutdown
+
+  protected
+
+  def parse_source_limits(opts)
+
+    raw = nil
+    SOURCE_LIMIT_VALUE_OPTIONS.each do |k|
+      v = opts[k]
+      break raw = v if v.is_a?(Numeric)
+    end
+
+    raw ||= 1 if opts[:serialize_jobs]
+
+    vs = {}
+    SOURCE_LIMIT_MAP_OPTIONS.each do |k|
+      v = opts[k]
+      vs.merge!(v) if v.is_a?(Hash)
+    end
+
+    limits = {}
+    limits[:default] = Integer(raw) if raw
+
+    vs.each do |source_name, v|
+      next unless v.is_a?(Numeric) && v > 0
+      key = source_name.to_sym == :default ? :default : source_name.to_s
+      limits[key] = Integer(v)
+    end
+
+    limits
+  end
+
+  def source_limit_for(source, job_opts)
+
+    limit = nil
+    SOURCE_LIMIT_VALUE_OPTIONS.each do |k|
+      v = job_opts[k]
+      break limit = v if v.is_a?(Numeric)
+    end
+
+    if source
+      limit ||= @source_limits[source.to_s]
+      limit ||= @source_limits[:default]
+      limit ||= 1
+    end
+
+    limit
+  end
+
+  def source_gate(source, job_opts)
+
+    limit = source_limit_for(source, job_opts)
+
+    return nil unless limit
+
+    name = source.nil? ? :default : source.to_s
+
+    gate =
+      if @source_gates[name].is_a?(Rufus::Scheduler::SourceGate)
+        @source_gates[name]
+      else
+        @source_gates[name] = Rufus::Scheduler::SourceGate.new(name, limit)
+      end
+
+    gate.limit = limit
+
+    gate
+  end
+
+  def mutex_gate(m)
+
+    if m.is_a?(Mutex)
+      key = "mutex:#{m.object_id}"
+      name = key
+    else
+      key = "mutex:#{m}"
+      name = key
+      @mutexes[m.to_s] ||= Mutex.new
+    end
+
+    @source_gates[key] ||= Rufus::Scheduler::SourceGate.new(name, 1)
+  end
+
+  def gates_for(job)
+
+    gates = []
+
+    if job.source
+      gates << source_gate(job.source, job.opts)
+    elsif SOURCE_LIMIT_VALUE_OPTIONS.any? { |k| job.opts[k] }
+      gates << source_gate(nil, job.opts)
+    end
+
+    Array(job.opts[:mutex]).each do |m|
+      next if job.source && m.to_s == job.source
+      gates << mutex_gate(m)
+    end
+
+    gates.compact.uniq
+  end
+
+  public
+
+  def enqueue_execution(job, time)
+
+    execution = nil
+
+    @dispatch_mutex.synchronize do
+
+      return nil if job.opts[:overlap] == false && overlapping?(job)
+
+      @execution_sequence += 1
+      execution = Rufus::Scheduler::Execution.new(
+        job, time, @execution_sequence, gates_for(job))
+
+      @executions << execution
+      @pending << execution
+
+      dispatch_executions
+    end
+
+    execution
+  end
+
+  def overlapping?(job)
+
+    @executions.any? do |e|
+      e.job == job && (e.pending? || e.assigned? || e.running?)
+    end
+  end
+
+  def dispatch_executions
+
+    return if @started_at.nil?
+
+    loop do
+
+      break unless vacant_work_slot?
+
+      execution = next_dispatchable_execution
+
+      break unless execution
+
+      @pending.delete(execution)
+
+      execution.mark_assigned
+      @work_queue << execution
+
+      ensure_work_thread
+    end
+  end
+
+  def next_dispatchable_execution
+
+    blocked_sources = {}
+
+    @pending
+      .select(&:pending?)
+      .sort_by(&:sequence)
+      .each do |execution|
+
+        next unless execution.job_overlap_allowed?(@executions)
+
+        key = execution.source_key
+
+        next if key && blocked_sources[key]
+
+        return execution if execution.gates.all?(&:available?)
+
+        blocked_sources[key] = true if key
+      end
+
+    nil
+  end
+
+  def start_work_thread
+
+    thread =
+      Thread.new do
+
+        ct = Thread.current
+
+        ct[:rufus_scheduler_job] = true
+          # indicates that the thread is going to be assigned immediately
+
+        ct[@thread_key] = true
+        ct[:rufus_scheduler_work_thread] = true
+
+        loop do
+
+          break if @started_at == nil
+
+          item = @work_queue.pop
+
+          break if item == :shutdown
+          break if @started_at == nil
+
+          if item.is_a?(Rufus::Scheduler::Execution)
+            execute_execution(item)
+          else
+            job, time = item
+            next if job.unscheduled_at
+            job.run_scheduled(time)
+          end
+        end
+      end
+
+    thread[@thread_key] = true
+    thread[:rufus_scheduler_work_thread] = true
+
+    thread
+  end
+
+  def execute_execution(execution)
+
+    return unless start_execution(execution)
+
+    err = nil
+
+    begin
+
+      execution.job.run_execution(execution)
+
+    rescue Rufus::Scheduler::Job::KillSignal
+
+      # simply go on looping
+
+    rescue StandardError => se
+
+      err = se
+
+    ensure
+
+      finish_execution(execution, err)
+    end
+  end
+
+  def enqueue_plain_job(job, time)
+
+    ensure_work_thread
+    @work_queue << [ job, time ]
+  end
+
+  def vacant_work_slot?
+
+    ts = work_threads
+
+    vac = ts.count { |t| t[:rufus_scheduler_job] == nil }
+    que = @work_queue.size
+
+    vac - que > 0 || ts.size < max_work_threads
+  end
+
+  def ensure_work_thread
+
+    ts = work_threads
+
+    vac = ts.count { |t| t[:rufus_scheduler_job] == nil }
+    que = @work_queue.size
+
+    start_work_thread if vac - que < 1 && ts.size < max_work_threads
+  end
+
+  public
+
+  def job_waiting?(job)
+
+    @dispatch_mutex.synchronize do
+      @pending.any? { |e| e.job == job }
+    end
+  end
+
+  def executions_for(job)
+
+    @dispatch_mutex.synchronize do
+      (@executions + @execution_history)
+        .select { |e| e.job == job }
+        .collect(&:to_h)
+    end
+  end
+
+  def start_execution(execution)
+
+    @dispatch_mutex.synchronize do
+      return false if execution.cancelled?
+
+      execution.mark_running
+      true
+    end
+  end
+
+  def finish_execution(execution, err=nil)
+
+    @dispatch_mutex.synchronize do
+
+      execution.record_error(err)
+      execution.mark_finished
+
+      @executions.delete(execution)
+      @execution_history << execution
+      @execution_history.shift while @execution_history.size > 1024
+
+      dispatch_executions
+    end
+  end
+
+  public
+
+  def cancel_execution(execution)
+
+    @dispatch_mutex.synchronize do
+
+      return false unless execution.cancel
+
+      @pending.delete(execution)
+      @executions.delete(execution)
+      dispatch_executions
+      true
+    end
+  end
+
+  def cancel_pending_for(job)
+
+    @dispatch_mutex.synchronize do
+      cancelled = @executions.select do |e|
+        e.job == job && (e.pending? || e.assigned?)
+      end
+      cancelled.each(&:cancel)
+      @pending.reject! { |e| e.cancelled? }
+      @executions.reject! { |e| e.cancelled? }
+      dispatch_executions
+      cancelled
+    end
+  end
+
+  protected
+
+  def execution_records
+
+    @dispatch_mutex.synchronize do
+      @executions.collect(&:to_h)
+    end
+  end
+
+  def source_peaks
+
+    @dispatch_mutex.synchronize do
+      @source_gates.values.collect(&:stats)
+    end
+  end
+
+  public
+
+  def source_stats
+
+    source_peaks
+  end
+
+  def executions_snapshot
+
+    execution_records
+  end
 
   protected
 
