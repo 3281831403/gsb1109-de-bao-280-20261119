@@ -193,6 +193,13 @@ class Rufus::Scheduler::EveryJob < Rufus::Scheduler::EvInJob
     time + @frequency
   end
 
+  # An "every" window ends at the next planned trigger time.
+  #
+  def window_deadline_for(window_time)
+
+    window_time + @frequency
+  end
+
   protected
 
   def set_next_time(trigger_time, is_post=false, now=nil)
@@ -301,6 +308,13 @@ class Rufus::Scheduler::CronJob < Rufus::Scheduler::RepeatJob
   def next_time_from(time)
 
     @cron_line.next_time(time)
+  end
+
+  # A cron window ends at the next planned occurrence.
+  #
+  def window_deadline_for(window_time)
+
+    @cron_line.next_time(window_time)
   end
 
   protected

@@ -17,6 +17,7 @@ class Rufus::Scheduler
   require 'rufus/scheduler/jobs_core'
   require 'rufus/scheduler/jobs_one_time'
   require 'rufus/scheduler/jobs_repeat'
+  require 'rufus/scheduler/jobs_retry'
   require 'rufus/scheduler/job_array'
   require 'rufus/scheduler/locks'
 
@@ -29,6 +30,13 @@ class Rufus::Scheduler
   # This error is thrown when the :timeout attribute triggers
   #
   class TimeoutError < Error; end
+
+  #
+  # Mixin for errors that are eligible for an in-window retry.
+  # Include it in an error class (or extend an error instance) to
+  # make a job with the :retry option schedule another attempt.
+  #
+  module RetriableError; end
 
   #
   # For when the scheduler is not running
@@ -55,6 +63,21 @@ class Rufus::Scheduler
 
   attr_reader :work_queue
 
+  # Retry entries that are still waiting for their start time.
+  #
+  def waiting_retries
+
+    @retry_mutex.synchronize {
+      @retry_entries.select { |r| r.waiting? }.dup }
+  end
+
+  # All retry entries (including dispatched and terminated ones).
+  #
+  def retry_entries
+
+    @retry_mutex.synchronize { @retry_entries.dup }
+  end
+
   def initialize(opts={})
 
     @opts = opts
@@ -71,6 +94,11 @@ class Rufus::Scheduler
 
     @work_queue = Queue.new
     @join_queue = Queue.new
+
+    @retry_mutex = Mutex.new
+    @retry_entries = []
+
+    @clock = nil
 
     #@min_work_threads =
     #  opts[:min_work_threads] || opts[:min_worker_threads] ||
@@ -637,6 +665,7 @@ class Rufus::Scheduler
           begin
 
             unschedule_jobs
+            process_retries unless @paused_at
             trigger_jobs unless @paused_at
             timeout_jobs
 
@@ -665,13 +694,138 @@ class Rufus::Scheduler
 
   def trigger_jobs
 
-    now = EoTime.now
+    now = self.now
 
     @jobs.each(now) do |job|
 
       job.trigger(now)
     end
   end
+
+  # Schedules a retry for a failed window.
+  #
+  # Called by a job (from a work thread) after a retriable error. Only
+  # one retry is kept per (job, window): submitting the same error twice
+  # does not add more retries. Returns the JobRetry or false.
+  #
+  def schedule_retry(job, window_time, start_at, deadline, attempt)
+
+    entry = nil
+
+    @retry_mutex.synchronize do
+
+      if @retry_entries.any? { |r|
+           r.job == job &&
+           r.window_time == window_time &&
+           (r.waiting? || r.dispatched?)
+         }
+        return false
+      end
+
+      entry =
+        JobRetry.new(
+          self, job, window_time, start_at, deadline, attempt)
+
+      @retry_entries << entry
+    end
+
+    entry
+  end
+
+  # Cancels the retries still tied to a window. Called when the original
+  # window eventually succeeds. Running retries are left alone.
+  #
+  def cancel_window_retries(job, window_time)
+
+    cancelled = nil
+
+    @retry_mutex.synchronize do
+
+      cancelled =
+        @retry_entries.select { |r|
+          r.job == job &&
+          r.window_time == window_time &&
+          (r.waiting? || r.dispatched?) }
+
+      @retry_entries -= cancelled
+
+      cancelled.each { |r| r.state = :cancelled }
+    end
+
+    cancelled.each { |r| retry_callback(:on_retry_complete, r) }
+
+    cancelled
+  end
+
+  def remove_retry(entry)
+
+    @retry_mutex.synchronize { @retry_entries.delete(entry) }
+  end
+
+  # Window times (as float keys) that still have a non-terminal retry.
+  #
+  def live_window_keys(job)
+
+    @retry_mutex.synchronize do
+      @retry_entries
+        .reject { |r| r.terminal? }
+        .select { |r| r.job == job }
+        .map { |r| r.window_time.to_f }
+    end
+  end
+
+  # Runs on the scheduler thread. Hands the retries whose start time has
+  # come to a work thread and gives a definitive terminal state to the
+  # ones still waiting past their window deadline.
+  #
+  def process_retries
+
+    now = self.now
+
+    due, expired = nil, nil
+
+    @retry_mutex.synchronize do
+
+      waiting = @retry_entries.select(&:waiting?)
+
+      due = waiting.select { |r| r.start_at <= now }
+      expired = due.select { |r| r.deadline && r.deadline <= now }
+      due -= expired
+
+      @retry_entries -= expired
+
+      expired.each { |r| r.state = :expired }
+      due.each { |r| r.state = :dispatched }
+    end
+
+    expired.each { |r| retry_callback(:on_retry_complete, r) }
+    due.each { |r| r.dispatch(now) }
+  end
+
+  # Invokes a scheduler-level retry callback, mirroring Job#callback.
+  #
+  def retry_callback(meth, entry)
+
+    return true unless respond_to?(meth)
+
+    arity = method(meth).arity
+    args = [ entry ][0, (arity < 0 ? 1 : arity)]
+
+    send(meth, *args)
+  end
+
+  # The scheduler clock. Defaults to the real current time but can be
+  # replaced by a controllable clock in tests.
+  #
+  def now
+
+    @clock ? @clock.call : EoTime.now
+  end
+
+  attr_writer :clock
+
+  public :schedule_retry, :cancel_window_retries, :remove_retry,
+    :live_window_keys, :retry_callback, :now, :clock=
 
   def timeout_jobs
 

@@ -1237,6 +1237,64 @@ def scheduler.on_error(job, error)
 end
 ```
 
+### In-window retries (`:retry`)
+
+A job can be given a `:retry` option. When a run fails with a retriable
+error, rufus-scheduler schedules another attempt of the **same window**.
+That retry may only start before the window closes; the next planned
+window still happens on the original schedule and is never considered an
+attempt of the previous window.
+
+For an `every` or `cron` job the window closes at the next planned
+trigger time. The deadline itself is excluded: an attempt admitted at
+exactly the deadline does not run and the old window is given a terminal
+`expired` state.
+
+```ruby
+class CollectionError < StandardError
+  include Rufus::Scheduler::RetriableError
+end
+
+scheduler.every '5m', retry: { in: '1m', attempts: 2 } do
+  # raise CollectionError to have the window retried
+end
+```
+
+`retry:` accepts:
+
+* `true` or a Hash — retry once, immediately (or after `:in`)
+* an Integer — maximum number of retry attempts
+* `{ in: duration }` — how long to wait before the retry
+* `{ attempts: n }` — maximum number of retry attempts
+* `{ retry_if: ->(job, error) { ... } }` — a predicate deciding whether
+  an error is retriable. When given, it replaces the default rule which
+  retries errors including `Rufus::Scheduler::RetriableError`.
+
+The admission decision is taken when a work thread actually enters the
+handler, not when the retry is queued, so a busy worker that only frees
+at the deadline makes the retry expire instead of running late. Only one
+retry is kept per window: reporting the same error twice does not add
+more retries, and if the original window eventually succeeds, the retry
+still waiting for it is voided. Jobs without a `:retry` option keep the
+existing behaviour.
+
+The scheduler also accepts two optional callbacks:
+
+```ruby
+def scheduler.on_retry_start(entry)
+  # a retry attempt actually starts
+end
+
+def scheduler.on_retry_complete(entry)
+  # the retry reached a terminal state:
+  # :succeeded, :failed, :expired or :cancelled
+end
+```
+
+`entry` is a `Rufus::Scheduler::JobRetry` exposing `#job`,
+`#window_time`, `#attempt`, `#start_at`, `#deadline`, `#state`,
+`#started_at`, `#ended_at` and `#error`.
+
 ## Callbacks
 
 ### Rufus::Scheduler #on_pre_trigger and #on_post_trigger callbacks
