@@ -697,9 +697,23 @@ def _cmd_diff(runner, args):
     print(diff if diff else 'schema matches models.')
 
 
+def _cmd_compat(runner, args):
+    if not args.models:
+        raise MigrationError('compat requires a models module.')
+    from playhouse.schema_diff import compat_report
+    models, skipped = _resolve_models(args.models)
+    for name in skipped:
+        sys.stderr.write('skipped: %s (no fields)\n' % name)
+    report = compat_report(runner.database, models)
+    print(report)
+    # Exit 1 for a compatibility problem, like status does for pending
+    # migrations, so this can gate a deploy.
+    return 0 if report.compatible else 1
+
+
 # Mirrored by the subparser declarations in _parser().
 _COMMANDS = ('status', 'up', 'down', 'initial', 'create', 'generate',
-             'fake', 'diff')
+             'fake', 'diff', 'compat')
 
 
 def _read_config(path):
@@ -796,6 +810,11 @@ def _parser(config):
                        help='print schema drift against the models')
     p.add_argument('models', **models_arg)
     p.set_defaults(func=_cmd_diff)
+
+    p = sub.add_parser('compat', parents=[common],
+                       help='read-only key/reference compatibility report')
+    p.add_argument('models', **models_arg)
+    p.set_defaults(func=_cmd_compat)
     return parser
 
 

@@ -2148,6 +2148,19 @@ class TestMigrationsCLIDiff(BaseTestCase):
         self.assertEqual(rc, 2)
         self.assertEqual(err, 'error: diff requires a models module.\n')
 
+    def test_cli_compat(self):
+        # compat analyzes the models against the live schema without
+        # writing to it: a missing table is informational, not an error.
+        rc, out, err = run_cli(self.url, 'compat', 'cli_diff_models',
+                               '-d', self.migdir)
+        self.assertEqual(rc, 0)
+        self.assertIn('ignored main.widget', out)
+        self.assertIn('skipped: Base (no fields)', err)
+
+        rc, out, err = run_cli(self.url, 'compat', '-d', self.migdir)
+        self.assertEqual(rc, 2)
+        self.assertEqual(err, 'error: compat requires a models module.\n')
+
     def test_cli_diff_and_generate(self):
         # diff: field-less base skipped and reported, drift printed.
         rc, out, err = run_cli(self.url, 'diff', 'cli_diff_models',

@@ -949,6 +949,9 @@ Example usage:
    # Print schema drift against the models:
    pwmigrate app.settings.db diff app.models
 
+   # Read-only key/reference preflight (exits 1 if incompatible):
+   pwmigrate app.settings.db compat app.models
+
    # Record all pending migrations as applied without running them:
    pwmigrate app.settings.db fake
 
@@ -1027,6 +1030,9 @@ Commands
 |              | stopping after ``target`` when given.                      |
 +--------------+------------------------------------------------------------+
 | ``diff``     | Print schema differences against a models module.          |
++--------------+------------------------------------------------------------+
+| ``compat``   | Read-only key/reference compatibility report against a     |
+|              | models module. Exits 1 when the change is not compatible.  |
 +--------------+------------------------------------------------------------+
 
 Command-line options:
@@ -1207,6 +1213,107 @@ ignored. Virtual models (sqlite FTS, etc.) are skipped.
    described. Plain additions carry ``columns``/``unique`` and no name
    (the name is chosen at creation). Removals always carry the name to
    drop.
+
+.. _schema-compat:
+
+Key compatibility preflight
+---------------------------
+
+``diff_models()`` compares names. It does not inspect a key column's
+declared type, affinity, collation, ``STRICT`` or ``WITHOUT ROWID``
+modifiers, so a diff that reads like column or index churn can still make
+existing parent rows collide, or turn an already-matched child reference
+into an orphan, once the model's key declarations replace the live ones.
+``compat_report()`` answers those questions before a migration is run. It
+is read-only: the source tables are only read. Rows are copied to a
+throw-away in-memory SQLite connection, converted through the exact
+declarations Peewee would emit, and matched with SQLite's own conversion
+and foreign-key rules. The existing :class:`SchemaDiff` is included
+unchanged as ``schema_diffs``.
+
+.. code-block:: python
+
+   from playhouse.schema_diff import compat_report
+
+   report = compat_report(db, [User, Tweet, Note])
+   if report:
+       print(report)  # conflicts, orphaned references, key changes
+
+.. function:: compat_report(database, models)
+
+   Compare live key declarations and foreign-key references with the
+   models. Only :class:`~peewee.SqliteDatabase` is supported. Returns a
+   :class:`CompatReport`.
+
+.. class:: CompatReport
+
+   A named tuple with six lists:
+
+   * ``key_diffs``: :class:`KeyDiff` for each existing table whose model
+     primary key is declared differently, including spelling-only
+     changes.
+   * ``parent_conflicts``: :class:`ParentConflict` entries.
+   * ``reference_mismatches``: :class:`ReferenceMismatch` entries.
+   * ``ignored_tables``: :class:`IgnoredTable` entries, for example a
+     same-named table in another attached schema, a virtual table, or a
+     model table that does not exist yet.
+   * ``schema_diffs``: the ordinary :class:`SchemaDiff`.
+   * ``warnings``: analysis limits (for example a referenced key the
+     model does not declare).
+
+   The report is truthy when a key change is ``'incompatible'`` or when a
+   conflict or reference mismatch was found. Spelling-only differences
+   alone keep it falsy; ``report.compatible`` is the inverse.
+
+.. class:: KeyDiff
+
+   Named tuple ``(table, status, live_columns, model_columns, live_sql,
+   model_sql, notes)``. ``status`` is:
+
+   * ``'same'``: the declarations agree.
+   * ``'declaration'``: the spelling or type name differs, but SQLite's
+     storage classes, affinity and comparison rules for existing key
+     values are unchanged (for example ``VARCHAR(64)`` versus
+     ``CHAR(64)``, or ``INTEGER PRIMARY KEY`` versus ``INT PRIMARY KEY``,
+     where only the rowid-alias behavior differs).
+   * ``'incompatible'``: a key column's affinity or collation changes, so
+     existing keys can convert, compare or match differently.
+
+   ``notes`` names each concrete difference; ``live_sql`` / ``model_sql``
+   are normalized key declarations.
+
+.. class:: ParentConflict
+
+   Named tuple ``(table, columns, rows, reason)``. Two live parent rows
+   that the model's key treats as one key. ``rows`` keeps both sides as
+   :class:`KeyRow` entries: ``rowid`` is the source rowid, ``key`` the
+   source value before conversion, and ``types`` the SQLite ``typeof()``
+   of each key part. ``reason`` is ``'converted-key-collision'`` when the
+   conversion makes the keys equal, or the SQLite error for a key the
+   model declaration cannot accept. The batch is tested as a whole, so a
+   pair that is only a conflict together is reported together.
+
+.. class:: ReferenceMismatch
+
+   Named tuple ``(child_table, child_columns, parent_table,
+   parent_columns, rows, live_missing, reason)``. ``rows`` holds
+   :class:`MismatchRow` entries (child rowid, raw key, stored types).
+   ``reason`` is:
+
+   * ``'orphaned'``: the live key matched the parent and the model key
+     does not.
+   * ``'live-orphan'``: the live declaration already had no parent.
+   * ``'model-key-missing'``: the model no longer declares the referenced
+     key, so every live match is lost.
+
+   A composite foreign key with any ``NULL`` part is satisfied, as in
+   SQLite, and is not reported.
+
+Matching uses the parent declaration's affinity and collation, exactly as
+SQLite's foreign-key check does, and is evaluated against the whole batch
+rather than value by value. ``typeof()`` of one value, the result of
+inserting rows independently, or a same-named table in another schema is
+therefore never accepted as proof of compatibility.
 
 .. _reflection:
 

@@ -12,10 +12,12 @@ from playhouse.fields import IntEnumField
 from playhouse.migrations import Runner
 from playhouse.migrations import template
 from playhouse.schema_diff import IndexDiff
+from playhouse.schema_diff import compat_report
 from playhouse.schema_diff import diff_models
 
 from .base import IS_CRDB
 from .base import IS_MYSQL
+from .base import BaseTestCase
 from .base import ModelTestCase
 from .base import TestModel
 from .base import requires_models
@@ -926,3 +928,349 @@ class TestTemplateRoundTrip(ModelTestCase):
         body = template(diff_models(self.database, models))
         self.apply(body, 'kv')
         self.assertFalse(diff_models(self.database, models))
+
+
+# Compatibility preflight.  These tests build a private database with an
+# attached ''aux'' schema, so they do not touch the shared test database.
+class TestCompatReport(BaseTestCase):
+    def setUp(self):
+        super(TestCompatReport, self).setUp()
+        self.db = SqliteDatabase(':memory:')
+        self.db.connect()
+        self.db.execute_sql("ATTACH ':memory:' AS aux")
+
+    def tearDown(self):
+        try:
+            self.db.close()
+        finally:
+            super(TestCompatReport, self).tearDown()
+
+    def test_read_only_hook_sees_no_writes(self):
+        self.db.execute_sql('CREATE TABLE aux.p(k TEXT PRIMARY KEY, v TEXT)')
+        self.db.execute_sql("INSERT INTO aux.p VALUES ('x', '1')")
+
+        class P(Model):
+            k = TextField(primary_key=True)
+            v = TextField()
+
+            class Meta:
+                database = self.db
+                table_name = 'p'
+                schema = 'aux'
+
+        writes = []
+        def hook(event):
+            statement = event.sql.lstrip().split(None, 1)[0].upper()
+            if statement not in ('SELECT', 'PRAGMA', 'WITH'):
+                writes.append(event.sql)
+        self.db.query_hooks.append(hook)
+        try:
+            compat_report(self.db, [P])
+            compat_report(self.db, [P])
+        finally:
+            self.db.query_hooks.remove(hook)
+        self.assertEqual(writes, [])
+
+    def test_read_only_and_schema_diff_untouched(self):
+        self.db.execute_sql('CREATE TABLE aux.p(k TEXT PRIMARY KEY, v TEXT)')
+        self.db.execute_sql("INSERT INTO aux.p VALUES ('x', 'one')")
+
+        class P(Model):
+            k = TextField(primary_key=True)
+            v = TextField()
+            extra = IntegerField(null=True)
+
+            class Meta:
+                database = self.db
+                table_name = 'p'
+                schema = 'aux'
+
+        before = self.db.execute_sql('SELECT * FROM aux.p').fetchall()
+        diff_before = str(diff_models(self.db, [P]))
+        report = compat_report(self.db, [P])
+        after = self.db.execute_sql('SELECT * FROM aux.p').fetchall()
+        self.assertEqual(before, after)
+        self.assertEqual(str(diff_models(self.db, [P])), diff_before)
+        self.assertEqual(str(report.schema_diffs), diff_before)
+
+    def test_declaration_only_equivalence(self):
+        # VARCHAR(64) with NOCASE is spelled the same way by both sides;
+        # the extra whitespace-invariant comparison must not report drift.
+        self.db.execute_sql('CREATE TABLE aux.t(a TEXT PRIMARY KEY, v TEXT)')
+        self.db.execute_sql("INSERT INTO aux.t VALUES ('x', '1')")
+
+        class T(Model):
+            a = TextField(primary_key=True)
+            v = TextField()
+
+            class Meta:
+                database = self.db
+                table_name = 't'
+                schema = 'aux'
+
+        report = compat_report(self.db, [T])
+        self.assertFalse(report)
+        self.assertEqual(report.key_diffs[0].status, 'same')
+        self.assertFalse(report.parent_conflicts)
+        self.assertFalse(report.reference_mismatches)
+
+    def test_int_pk_spelling_is_declaration_only(self):
+        # INTEGER PRIMARY KEY is a rowid alias; INT PRIMARY KEY is a real
+        # key.  Existing values still compare the same way, so this is
+        # reported without failing the preflight.
+        db = SqliteDatabase(':memory:', field_types={'INT': 'INT'})
+        db.connect()
+        try:
+            db.execute_sql("ATTACH ':memory:' AS aux")
+            db.execute_sql('CREATE TABLE aux.p(k INTEGER PRIMARY '
+                           'KEY, v TEXT)')
+            db.execute_sql("INSERT INTO aux.p VALUES (7, 'x')")
+
+            class P(Model):
+                k = IntegerField(primary_key=True)
+                v = TextField()
+
+                class Meta:
+                    database = db
+                    table_name = 'p'
+                    schema = 'aux'
+
+            report = compat_report(db, [P])
+            self.assertFalse(report)
+            self.assertEqual(report.key_diffs[0].status, 'declaration')
+            self.assertIn('aliases rowid', report.key_diffs[0].notes[-1])
+        finally:
+            db.close()
+
+    def test_composite_key_collision_and_lost_references(self):
+        # Live: TEXT affinity on a, NOCASE on b.  Model: ANY moves a to
+        # NUMERIC affinity, BINARY makes b case-sensitive.  '001' and '1'
+        # are one key under the model; the live references are lost.
+        self.db.execute_sql('CREATE TABLE aux.pa(a TEXT, b TEXT COLLATE '
+                            'NOCASE, PRIMARY KEY(a, b))')
+        self.db.execute_sql("INSERT INTO aux.pa VALUES ('001', 'ABC')")
+        self.db.execute_sql("INSERT INTO aux.pa VALUES ('1', 'ABC')")
+        self.db.execute_sql('CREATE TABLE aux.ca(id INTEGER PRIMARY KEY, '
+                            'a TEXT, b TEXT, FOREIGN KEY(a, b) '
+                            'REFERENCES pa(a, b))')
+        self.db.execute_sql("INSERT INTO aux.ca VALUES (1, '001', 'abc')")
+        self.db.execute_sql("INSERT INTO aux.ca VALUES (2, '1', 'abc')")
+        self.db.execute_sql("INSERT INTO aux.ca VALUES (3, NULL, 'abc')")
+
+        class PA(Model):
+            a = AnyField()
+            b = TextField(collation='BINARY')
+
+            class Meta:
+                database = self.db
+                table_name = 'pa'
+                schema = 'aux'
+                primary_key = CompositeKey('a', 'b')
+
+        report = compat_report(self.db, [PA])
+        self.assertTrue(report)
+        self.assertEqual(report.key_diffs[0].status, 'incompatible')
+
+        conflict, = report.parent_conflicts
+        self.assertEqual(conflict.rowids, [1, 2])
+        self.assertEqual(conflict.keys, [('001', 'ABC'), ('1', 'ABC')])
+        self.assertEqual(conflict.reason, 'converted-key-collision')
+
+        orphan, = report.reference_mismatches
+        self.assertEqual(orphan.reason, 'orphaned')
+        self.assertEqual(orphan.child_rowids, [1, 2])
+        self.assertEqual(orphan.child_keys, [('001', 'abc'), ('1', 'abc')])
+
+    def test_strict_any_keeps_text_and_numeric_distinct(self):
+        # Under STRICT, ANY has no affinity: '001' stays text and does not
+        # collide with numeric 1.  The reference still fails because the
+        # model's key is a different equality for the child side.
+        self.db.execute_sql('CREATE TABLE aux.pa(a TEXT, b TEXT COLLATE '
+                            'NOCASE, PRIMARY KEY(a, b)) STRICT')
+        self.db.execute_sql("INSERT INTO aux.pa VALUES ('001', 'ABC')")
+        self.db.execute_sql("INSERT INTO aux.pa VALUES ('1', 'ABC')")
+
+        class PA(Model):
+            a = AnyField()
+            b = TextField(collation='BINARY')
+
+            class Meta:
+                database = self.db
+                table_name = 'pa'
+                schema = 'aux'
+                primary_key = CompositeKey('a', 'b')
+                strict_tables = True
+
+        report = compat_report(self.db, [PA])
+        self.assertTrue(report)
+        self.assertFalse(report.parent_conflicts)
+        self.assertEqual(report.reference_mismatches, [])
+
+    def test_case_only_reference_is_lost(self):
+        self.db.execute_sql('CREATE TABLE aux.pc(k TEXT COLLATE NOCASE '
+                            'PRIMARY KEY, v TEXT)')
+        self.db.execute_sql("INSERT INTO aux.pc VALUES ('ABC', 'a')")
+        self.db.execute_sql('CREATE TABLE aux.cc(id INTEGER PRIMARY KEY, '
+                            'k TEXT, FOREIGN KEY(k) REFERENCES pc(k))')
+        self.db.execute_sql("INSERT INTO aux.cc VALUES (1, 'abc')")
+        self.db.execute_sql("INSERT INTO aux.cc VALUES (2, 'abc')")
+        self.db.execute_sql("INSERT INTO aux.cc VALUES (3, 'ABC')")
+
+        class PC(Model):
+            k = TextField(collation='BINARY', primary_key=True)
+            v = TextField()
+
+            class Meta:
+                database = self.db
+                table_name = 'pc'
+                schema = 'aux'
+
+        report = compat_report(self.db, [PC])
+        self.assertTrue(report)
+        orphan, = report.reference_mismatches
+        self.assertEqual(orphan.reason, 'orphaned')
+        self.assertEqual(orphan.child_rowids, [1, 2])
+
+    def test_null_composite_fk_is_not_a_mismatch(self):
+        self.db.execute_sql('CREATE TABLE aux.p(a TEXT, b TEXT COLLATE '
+                            'NOCASE, PRIMARY KEY(a, b))')
+        self.db.execute_sql("INSERT INTO aux.p VALUES ('x', 'ABC')")
+        self.db.execute_sql('CREATE TABLE aux.c(id INTEGER PRIMARY KEY, '
+                            'a TEXT, b TEXT, FOREIGN KEY(a, b) '
+                            'REFERENCES p(a, b))')
+        self.db.execute_sql("INSERT INTO aux.c VALUES (1, NULL, 'abc')")
+
+        class P(Model):
+            a = TextField()
+            b = TextField(collation='BINARY')
+
+            class Meta:
+                database = self.db
+                table_name = 'p'
+                schema = 'aux'
+                primary_key = CompositeKey('a', 'b')
+
+        report = compat_report(self.db, [P])
+        self.assertFalse(report.reference_mismatches)
+
+    def test_unique_target_reference_lost(self):
+        # The live parent declares a UNIQUE(a, b) target rather than a
+        # primary key; the model's collation change still orphans it.
+        self.db.execute_sql('CREATE TABLE aux.p(id INTEGER PRIMARY KEY, '
+                            'a TEXT, b TEXT COLLATE NOCASE)')
+        self.db.execute_sql('CREATE UNIQUE INDEX aux.p_ab ON p(a, b)')
+        self.db.execute_sql("INSERT INTO aux.p VALUES (1, 'x', 'ABC')")
+        self.db.execute_sql('CREATE TABLE aux.c(id INTEGER PRIMARY KEY, '
+                            'a TEXT, b TEXT, FOREIGN KEY(a, b) '
+                            'REFERENCES p(a, b))')
+        self.db.execute_sql("INSERT INTO aux.c VALUES (1, 'x', 'abc')")
+
+        class P(Model):
+            id = IntegerField(primary_key=True)
+            a = TextField()
+            b = TextField(collation='BINARY')
+
+            class Meta:
+                database = self.db
+                table_name = 'p'
+                schema = 'aux'
+                indexes = ((('a', 'b'), True),)
+
+        report = compat_report(self.db, [P])
+        orphan, = report.reference_mismatches
+        self.assertEqual(orphan.reason, 'orphaned')
+        self.assertEqual(orphan.child_rowids, [1])
+        self.assertEqual(orphan.child_keys, [('x', 'abc')])
+
+    def test_storable_spelling_stays_declaration_only(self):
+        # There is no conflicting row here, so INTEGER -> INT remains an
+        # informational declaration change even though the model key is a
+        # real key rather than a rowid alias.
+        db = SqliteDatabase(':memory:', field_types={'INT': 'INT'})
+        db.connect()
+        try:
+            db.execute_sql("ATTACH ':memory:' AS aux")
+            db.execute_sql('CREATE TABLE aux.p(k INTEGER PRIMARY KEY)')
+            db.execute_sql("INSERT INTO aux.p VALUES (1)")
+
+            class P(Model):
+                k = IntegerField(primary_key=True)
+
+                class Meta:
+                    database = db
+                    table_name = 'p'
+                    schema = 'aux'
+
+            report = compat_report(db, [P])
+            self.assertFalse(report)
+            self.assertEqual(report.key_diffs[0].status, 'declaration')
+        finally:
+            db.close()
+
+    def test_rejected_parent_key_orphans_reference(self):
+        # 'x' cannot be stored in the model's INTEGER key.  The parent key
+        # is rejected and the child that pointed at it is no longer
+        # matched, so both sides are reported.
+        self.db.execute_sql('CREATE TABLE aux.p(k TEXT PRIMARY KEY)')
+        self.db.execute_sql("INSERT INTO aux.p VALUES ('x')")
+        self.db.execute_sql('CREATE TABLE aux.c(id INTEGER PRIMARY KEY, '
+                            'k TEXT, FOREIGN KEY(k) REFERENCES p(k))')
+        self.db.execute_sql("INSERT INTO aux.c VALUES (1, 'x')")
+
+        class P(Model):
+            k = IntegerField(primary_key=True)
+
+            class Meta:
+                database = self.db
+                table_name = 'p'
+                schema = 'aux'
+
+        report = compat_report(self.db, [P])
+        self.assertTrue(report)
+        self.assertEqual(report.parent_conflicts[0].rowids, [1])
+        self.assertEqual(report.parent_conflicts[0].keys, ['x'])
+        self.assertEqual(report.reference_mismatches[0].reason, 'orphaned')
+        self.assertEqual(report.reference_mismatches[0].child_rowids, [1])
+
+    def test_null_key_is_a_conflict_not_a_collision(self):
+        # A live row with a NULL key cannot exist in a model TEXT PRIMARY
+        # KEY.  It must be reported as a conflict, and (per SQLite) it must
+        # not be mistaken for a duplicate of another NULL key.
+        self.db.execute_sql('CREATE TABLE aux.p(k TEXT, v TEXT)')
+        self.db.execute_sql("INSERT INTO aux.p VALUES (NULL, 'a')")
+        self.db.execute_sql("INSERT INTO aux.p VALUES (NULL, 'b')")
+
+        class P(Model):
+            k = TextField(primary_key=True)
+            v = TextField()
+
+            class Meta:
+                database = self.db
+                table_name = 'p'
+                schema = 'aux'
+
+        report = compat_report(self.db, [P])
+        self.assertTrue(report)
+        self.assertEqual(report.parent_conflicts[0].rowids, [1])
+        self.assertFalse(report.parent_conflicts[0].keys[0] is not None)
+
+    def test_same_name_in_another_schema_is_reported(self):
+        self.db.execute_sql('CREATE TABLE aux.t(a TEXT PRIMARY KEY, v TEXT)')
+        self.db.execute_sql("INSERT INTO aux.t VALUES ('x', 'aux')")
+        self.db.execute_sql('CREATE TABLE main.t(a TEXT PRIMARY KEY, v TEXT)')
+        self.db.execute_sql("INSERT INTO main.t VALUES ('x', 'main')")
+
+        class T(Model):
+            a = TextField(primary_key=True)
+            v = TextField()
+
+            class Meta:
+                database = self.db
+                table_name = 't'
+                schema = 'aux'
+
+        report = compat_report(self.db, [T])
+        self.assertFalse(report)
+        ignored = [i for i in report.ignored_tables if i.schema == 'main']
+        self.assertEqual(len(ignored), 1)
+        self.assertIn('same name', ignored[0].reason)
