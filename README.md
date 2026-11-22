@@ -158,6 +158,82 @@ split_url = urlsplit("https://example.com/path")
 result = extract.extract_urllib(split_url)
 ```
 
+### How to issue offline evidence for a report grouping
+
+When a partner has to check the suffix grouping of a report but may only
+receive rules for the hosts in that report, export a selective attestation
+bundle instead of the suffix list:
+
+```python
+import json
+import tempfile
+from pathlib import Path
+
+import tldextract
+
+rules = Path(tempfile.mkdtemp()) / "month.dat"
+rules.write_text(
+    "test\ncloud.test\n*.cloud.test\n!city.cloud.test\n"
+    "// ===BEGIN PRIVATE DOMAINS===\ntenant.cloud.test\n",
+    encoding="utf-8",
+)
+extract = tldextract.TLDExtract(
+    cache_dir=None,
+    suffix_list_urls=[rules.as_uri()],
+    fallback_to_snapshot=False,
+    include_psl_private_domains=True,
+)
+bundle = tldextract.attestation.build_bundle(
+    extract,
+    hosts=["city.cloud.test", "shop.tenant.cloud.test"],
+    modes=("public", "private"),
+)
+
+# Hand this value to the partner over a separate, trusted channel.
+loaded = extract._get_tld_extractor()
+commitment = tldextract.attestation.rules_commitment(
+    loaded.public_tlds, loaded.private_tlds, loaded.extra_tlds
+)
+```
+
+The verifier does not need the original machine, the source URL, or the full
+private list. Every rule, including undisclosed ones, is committed in a Merkle
+trie; a proof reveals only the host's own rule labels plus opaque hashes for the
+wildcard/exception siblings that decide the match. Verifying the delivered rows
+recomputes the whole `ExtractResult` - subdomain, domain, suffix, `is_private`,
+`registry_suffix`, and both grouping properties - for each mode:
+
+```python
+report = tldextract.attestation.verify_bundle(bundle, trusted_commitment=commitment)
+assert report.ok
+```
+
+Verification fails closed in the ways a partner audit needs:
+
+- Removing the exception material behind a wildcard makes the otherwise
+  plausible wildcard match **unverifiable**, not silently correct.
+- Changing a recorded host to one the evidence family does not cover reports
+  `host_not_covered`.
+- A proof that stops early can never be accepted as a shorter suffix.
+- Each row is checked independently, so one uncovered row does not hide the
+  evidence for the others.
+- The bundle is tied to the out-of-band rule checksum; it cannot vouch for
+  itself or silently substitute a different set of rules.
+
+The command line offers the same workflow without changing the ordinary
+extraction CLI:
+
+```zsh
+python -m tldextract.attestation export \
+  --suffix_list_url /srv/rules/month.dat --include_psl_private_domains \
+  --host city.cloud.test --host shop.tenant.cloud.test --out evidence.json
+
+python -m tldextract.attestation verify \
+  --bundle evidence.json --commitment "$TRUSTED_RULE_CHECKSUM" --rows delivered.json
+```
+
+`tldextract`'s normal `extract`/CLI paths are unaffected by issuing a bundle.
+
 ## Command Line
 
 ```zsh

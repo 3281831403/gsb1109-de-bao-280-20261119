@@ -724,6 +724,7 @@ class _PublicSuffixListTLDExtractor:
         self.include_psl_private_domains = include_psl_private_domains
         self.public_tlds = public_tlds
         self.private_tlds = private_tlds
+        self.extra_tlds = list(extra_tlds)
         self.tlds_incl_private = frozenset(public_tlds + private_tlds + extra_tlds)
         self.tlds_excl_private = frozenset(public_tlds + extra_tlds)
         self.tlds_incl_private_trie = Trie.create(

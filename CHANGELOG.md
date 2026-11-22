@@ -3,6 +3,22 @@
 After upgrading, update your cache file by deleting it or via `tldextract
 --update`.
 
+## 5.5.0 (2026-11-23)
+
+* Features
+  * Add `tldextract.attestation` for selective, offline-checkable evidence of
+    report groupings
+    * Commits every loaded rule in a Merkle trie; exports only the rule labels
+      used by the authorized hosts, plus opaque wildcard/exception proofs
+    * Verifies each delivered row independently for both public and private
+      modes, recomputing `suffix`, `is_private`, `registry_suffix`, and both
+      grouping properties
+    * Binds the bundle to an out-of-band rule checksum via `rules_commitment`
+    * Fails closed when exception material is removed, when a host is not
+      covered, when a proof is truncated, or when the trusted checksum differs
+    * Adds a `python -m tldextract.attestation` export/verify command that is
+      separate from the daily extraction CLI
+
 ## 5.4.0 (2026-10-03)
 
 * Features
