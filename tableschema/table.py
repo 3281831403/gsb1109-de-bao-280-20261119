@@ -8,6 +8,7 @@ from copy import copy
 from tabulator import Stream
 from functools import partial
 from collections import OrderedDict
+from uuid import uuid4
 from .storage import Storage
 from .schema import Schema
 from . import exceptions
@@ -17,6 +18,9 @@ from collections import defaultdict
 
 
 # Module API
+
+_UNSET = object()
+
 
 class Table(object):
     """Table representation
@@ -48,6 +52,7 @@ class Table(object):
         self.__schema = None
         self.__headers = None
         self.__storage = None
+        self.__version = options.pop('version', None)
         self.__post_cast = copy(post_cast)
 
         # Schema
@@ -65,11 +70,26 @@ class Table(object):
         else:
             if not isinstance(storage, Storage):
                 storage = Storage.connect(storage, **options)
-            if self.__schema:
-                storage.describe(source, self.__schema.descriptor)
-            headers = Schema(storage.describe(source)).field_names
-            self.__stream = Stream(partial(storage.iter, source), headers=headers)
             self.__storage = storage
+            if self.__schema:
+                self.__ensure_descriptor(storage, source)
+            # A versioned backend pins the descriptor and the rows to the
+            # same version for the whole life of this table.
+            self.__version = self.__resolve_version(storage, source)
+            headers = Schema(self.__describe(source)).field_names
+            self.__stream = Stream(
+                partial(storage.iter, source, **self.__version_option()),
+                headers=headers)
+
+    @property
+    def version(self):
+        """Version of the data this table is bound to.
+
+        # Returns
+            str/None: version identifier or `None` for non-versioned storage
+
+        """
+        return self.__version
 
     @property
     def headers(self):
@@ -393,7 +413,7 @@ class Table(object):
 
             # Infer (storage)
             else:
-                descriptor = self.__storage.describe(self.__source)
+                descriptor = self.__describe(self.__source)
                 if self.__schema is None:
                     self.__schema = Schema(descriptor)
                 if self.__headers is None:
@@ -405,6 +425,13 @@ class Table(object):
         """Save data source to file locally in CSV format with `,` (comma) delimiter
 
         > To save schema use `table.schema.save()`
+
+        For a versioned storage backend the publication is atomic: the
+        descriptor and the rows become visible together as a new version, or
+        not at all. Pass `versioned=True` to require this behaviour; a backend
+        that doesn't support it raises `UnsupportedVersioningError` before
+        anything is changed. `commit_id` is an idempotency key and
+        `base_version` is the version the caller based this publication on.
 
         # Arguments
             target (str): saving target (e.g. file path)
@@ -427,8 +454,25 @@ class Table(object):
 
         # Save (storage)
         else:
+            versioned = options.pop('versioned', False)
+            commit_id = options.pop('commit_id', None)
+            expected = options.pop('base_version', _UNSET)
+            if expected is _UNSET:
+                expected = options.pop('expected_version', _UNSET)
             if not isinstance(storage, Storage):
                 storage = Storage.connect(storage, **options)
+            if getattr(storage, 'versioned', False) is True:
+                if commit_id is None:
+                    commit_id = uuid4().hex
+                if expected is _UNSET:
+                    expected = storage.current_version(target)
+                receipt = storage.publish(
+                    target, self.__schema.descriptor,
+                    self.iter(cast=False), commit_id, base_version=expected)
+                return receipt
+            if versioned or commit_id is not None or expected is not _UNSET:
+                raise exceptions.UnsupportedVersioningError(
+                    'Storage backend does not support versioned publishing')
             storage.create(target, self.__schema.descriptor, force=True)
             storage.write(target, self.iter(cast=False))
             return storage
@@ -498,6 +542,33 @@ class Table(object):
         return foreign_keys
 
     # Private
+
+    def __ensure_descriptor(self, storage, source):
+        if getattr(storage, 'versioned', False) is not True:
+            storage.describe(source, self.__schema.descriptor)
+            return
+        # Preserve the legacy "describe on create" convenience for a bucket
+        # that doesn't exist yet without touching an existing version.
+        if storage.current_version(source) is None:
+            storage.describe(source, self.__schema.descriptor)
+
+    def __resolve_version(self, storage, source):
+        if getattr(storage, 'versioned', False) is not True:
+            if self.__version is not None:
+                raise exceptions.UnsupportedVersioningError(
+                    'Storage backend does not support versioned publishing')
+            return None
+        if self.__version is not None:
+            return self.__version
+        return storage.current_version(source)
+
+    def __version_option(self):
+        if self.__version is None:
+            return {}
+        return {'version': self.__version}
+
+    def __describe(self, source):
+        return self.__storage.describe(source, **self.__version_option())
 
     def __apply_processors(self, iterator, cast=True, exc_handler=None):
 

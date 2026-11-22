@@ -104,6 +104,24 @@ class StorageError(TableSchemaException):
     pass
 
 
+class UnsupportedVersioningError(StorageError):
+    """Storage backend doesn't support versioned publishing.
+    """
+    pass
+
+
+class VersionConflictError(StorageError):
+    """A publish was based on a version that is no longer current.
+    """
+    pass
+
+
+class CommitConflictError(StorageError):
+    """A commit id was reused for a different publication.
+    """
+    pass
+
+
 # Deprecated
 
 MultipleInvalid = TableSchemaException

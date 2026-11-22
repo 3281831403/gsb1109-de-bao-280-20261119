@@ -12,6 +12,20 @@ from . import exceptions
 
 # Module API
 
+class PublishReceipt(dict):
+    """Receipt returned by a versioned publish.
+
+    It behaves as a dictionary and also exposes its keys as attributes
+    (e.g. ``receipt.version`` and ``receipt['version']`` are equivalent).
+    """
+
+    def __getattr__(self, name):
+        try:
+            return self[name]
+        except KeyError:
+            raise AttributeError(name)
+
+
 @add_metaclass(ABCMeta)
 class Storage(object):
     """Storage factory/interface
@@ -47,9 +61,21 @@ class Storage(object):
     could include additional functionality specific to conrete storage system.
     See `plugins` below to know how to integrate custom storage plugin into your workflow.
 
+    # Versioned publishing
+
+    A backend that supports atomic, versioned publishing sets
+    `versioned = True` and implements `publish`, `current_version` and the
+    `version` arguments of `describe`/`iter`/`read`. Each publication stores
+    an immutable descriptor and row snapshot under a new version. Old readers
+    that pin a version keep reading that version while newer versions are
+    published. Backends without this capability keep the default `versioned`
+    value of `False` and continue to use `create`/`write`.
+
     """
 
     # Public
+
+    versioned = False
 
     @abstractmethod
     def __init__(self, **options):
@@ -189,3 +215,58 @@ class Storage(object):
 
         """
         pass
+
+    # Versioned publishing (optional)
+
+    def current_version(self, bucket):
+        """Return the current version of a bucket or `None` if it doesn't exist.
+
+        Backends supporting versioned publishing must override this method
+        and set `versioned = True`.
+
+        # Arguments
+            bucket (str): bucket name
+
+        # Raises
+            exceptions.UnsupportedVersioningError: if the backend is not versioned
+            exceptions.StorageError: raises on any error
+
+        # Returns
+            str/None: current version identifier
+
+        """
+        raise exceptions.UnsupportedVersioningError(
+            'Storage backend does not support versioned publishing')
+
+    def publish(self, bucket, descriptor, rows, commit_id, base_version=None):
+        """Atomically publish a descriptor and a row snapshot as a new version.
+
+        The operation is idempotent per `commit_id`. Replaying a commit
+        returns the receipt produced by the original successful publication
+        even if newer versions have been published in the meantime. A commit
+        based on a version that is no longer current is rejected with
+        `VersionConflictError`.
+
+        Implementations must consume `rows` lazily and must not expose a
+        partial descriptor or a partial set of rows if `rows` raises.
+
+        # Arguments
+            bucket (str): bucket name
+            descriptor (dict): Table Schema descriptor
+            rows (list[]/Iterator[list[]]): data rows, possibly a generator
+            commit_id (str): externally assigned idempotency key
+            base_version (str/None): version the publication is based on
+                (`None` means the bucket doesn't exist yet)
+
+        # Raises
+            exceptions.UnsupportedVersioningError: if the backend is not versioned
+            exceptions.VersionConflictError: if `base_version` is not current
+            exceptions.CommitConflictError: if `commit_id` is used for another bucket
+            exceptions.StorageError: raises on any error
+
+        # Returns
+            PublishReceipt: receipt with `commit_id`, `base_version` and `version`
+
+        """
+        raise exceptions.UnsupportedVersioningError(
+            'Storage backend does not support versioned publishing')

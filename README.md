@@ -565,6 +565,14 @@ Save data source to file locally in CSV format with `,` (comma) delimiter
 
 > To save schema use `table.schema.save()`
 
+When `storage` is a versioned backend the descriptor and the rows are
+published as one atomic version. Pass `commit_id` as an idempotency key and
+`base_version` as the version the publication is based on; a stale base is
+reported as `exceptions.VersionConflictError`. Pass `versioned=True` to
+require this behaviour: a backend that only implements `create`/`write`
+raises `exceptions.UnsupportedVersioningError` before anything is changed.
+Without versioning options the legacy `create`/`write` path is used.
+
 __Arguments__
 - __target (str)__: saving target (e.g. file path)
 - __storage (None/str)__: storage name like `sql` or `bigquery`
@@ -1219,6 +1227,64 @@ __Arguments__
 
 __Raises__
 - `exceptions.StorageError`: raises on any error
+
+
+#### `storage.current_version`
+```python
+storage.current_version(bucket)
+```
+Return the current version of a bucket or `None` if it doesn't exist.
+
+Versioned backends must override this method and set `versioned = True`.
+
+__Arguments__
+- __bucket (str)__: bucket name
+
+__Raises__
+- `exceptions.UnsupportedVersioningError`: if the backend is not versioned
+- `exceptions.StorageError`: raises on any error
+
+__Returns__
+
+`str/None`: current version identifier
+
+
+#### `storage.publish`
+```python
+storage.publish(bucket, descriptor, rows, commit_id, base_version=None)
+```
+Atomically publish a descriptor and a row snapshot as a new version.
+
+The descriptor and the rows become visible together or not at all. `rows`
+is consumed lazily, so a large publication doesn't have to be materialized
+in memory. The operation is idempotent per `commit_id`: replaying a commit
+returns the receipt produced by the original successful publication even if
+newer versions have been published in the meantime. A commit based on a
+version that is no longer current is rejected with
+`VersionConflictError` and never overwrites a newer version.
+
+__Arguments__
+- __bucket (str)__: bucket name
+- __descriptor (dict)__: Table Schema descriptor
+- __rows (list[]/Iterator[list[]])__: data rows, possibly a generator
+- __commit_id (str)__: externally assigned idempotency key
+- __base_version (str/None)__: version the publication is based on
+  (`None` means the bucket doesn't exist yet)
+
+__Raises__
+- `exceptions.UnsupportedVersioningError`: if the backend is not versioned
+- `exceptions.VersionConflictError`: if `base_version` is not current
+- `exceptions.CommitConflictError`: if `commit_id` is used for another bucket
+- `exceptions.StorageError`: raises on any error
+
+__Returns__
+
+`PublishReceipt`: receipt with `commit_id`, `bucket`, `base_version` and `version`
+
+Readers created with `Table(bucket, storage=..., version=...)` pin a version
+for their whole lifetime, so the descriptor and the remaining rows always
+come from the same snapshot. The bundled `sqlite` backend implements this
+interface on a local, reopenable database file.
 
 
 ### `validate`

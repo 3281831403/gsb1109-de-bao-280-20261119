@@ -14,6 +14,7 @@ from .table import Table
 from .schema import Schema
 from .field import Field
 from .storage import Storage
+from .storage import PublishReceipt
 from .validate import validate
 from .infer import infer
 from .schema import FailedCast
@@ -27,6 +28,9 @@ from .exceptions import UniqueKeyError
 from .exceptions import RelationError
 from .exceptions import UnresolvedFKError
 from .exceptions import StorageError
+from .exceptions import UnsupportedVersioningError
+from .exceptions import VersionConflictError
+from .exceptions import CommitConflictError
 
 # Deprecated
 
