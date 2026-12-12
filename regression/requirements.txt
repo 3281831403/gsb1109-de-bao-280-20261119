@@ -1,0 +1,9 @@
+# Runtime dependencies of the mapbox-vector-tile release under test
+# (the regression runner itself only adds a Python-stdlib Protobuf wire reader;
+# these are needed to encode real artifacts and for the pb2/decoder witnesses).
+shapely>=2.0
+protobuf>=4.21
+pyclipper>=1.3.0
+
+# To run the pytest face of the suite:
+pytest>=7.0
