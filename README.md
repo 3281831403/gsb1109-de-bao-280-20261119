@@ -5,6 +5,26 @@ drj@pobox.com
 # PYPNG HAS MOVED TO GITLAB: https://gitlab.com/drj11/pypng
 
 
+# STREAMING ADAM7 PREVIEW (task extension)
+
+This snapshot adds a receipt-driven streaming Adam7 decoder for partial /
+truncated / pause-resumed downloads.  Full contract, API and scenario
+mapping: **[`ADAM7_PREVIEW.md`](ADAM7_PREVIEW.md)**.
+
+- Library: `code/adam7_stream.py` (stdlib only; root shim `adam7_preview.py`)
+- Contract tests (51 checks, oracle = unmodified `png.Reader`):
+  `python3 -m pytest code/test_adam7_stream.py -q`
+- End-to-end scenarios + evidence under `artifacts/adam7_preview/`:
+  `python3 code/adam7_preview_demo.py`
+- CLI: `python3 code/adam7_stream.py <interlaced.png> --feed-size 1 --json r.json`
+
+The decoder emits one receipt per completed real Adam7 scanline with its
+full-image coordinates and original pixel counts, keeps the confirmed prefix
+append-only across later truncation/CRC failures, reports unknown regions
+explicitly, and only returns `verdict="verified"` after all rows, the zlib
+Adler check, every chunk CRC and IEND have closed.
+
+
 # INTRODUCTION
 
 PNG module for Python. PyPNG is written entirely in Python.
