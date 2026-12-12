@@ -1889,6 +1889,256 @@ class Reader:
         pixel = array(arraycode, itertools.chain(*pixel))
         return x, y, pixel, info
 
+    def read_window(self, tl, br, lenient=False):
+        """
+        Read only the rectangular window with opposite corners at
+        *tl* and *br* (each an ``(x, y)`` pair, with ``(0, 0)`` the
+        top-left as in ImageMagick).
+
+        Returns ``(width, height, rows, info)`` where *rows* yields,
+        for each image row from ``tl[1]`` to ``br[1] - 1``, a fresh
+        sequence holding the raw stored sample values for columns
+        ``tl[0]`` to ``br[0] - 1`` (one value per pixel per plane, in
+        strict row order).  Each row is a ``bytearray`` for bit depths
+        up to 8 and an :class:`array.array` of unsigned shorts for
+        16-bit.  For sub-byte images the packed samples are unpacked to
+        their stored values (0 to ``2**bitdepth - 1``); no rescaling or
+        palette conversion is ever performed, so ``info['bitdepth']``
+        is the bit depth stored in the ``IHDR`` chunk and the values are
+        never converted to display values.
+
+        Only the scanlines needed to reconstruct the window are
+        decoded.  Filtering is undone over whole scanlines because the
+        PNG filters may reference the preceding scanline or preceding
+        byte, but those out-of-window samples are not yielded and are
+        discarded row by row, so the full decoded image is never held in
+        memory.  For an interlaced image each Adam7 pass is read in file
+        order and only the window pixels are retained; pixels from other
+        passes are never spliced into a window coordinate.
+
+        The compressed stream is decompressed a bounded amount at a
+        time, so even when all the ``IDAT`` data is held in one chunk the
+        amount of raw byte data buffered never exceeds what is needed to
+        reconstruct the current scanline plus its filter state.  The
+        input stream is read at most once.
+
+        The :meth:`read` method semantics are unchanged; this method is
+        a separate, more memory-frugal path for reading part of an image.
+        """
+
+        left, top = tl
+        right, bottom = br
+        self.preamble(lenient=lenient)
+        if not (0 <= left < right <= self.width and
+                0 <= top < bottom <= self.height):
+            raise ValueError(
+                "window (%r, %r) is outside the %d x %d image"
+                % (tl, br, self.width, self.height))
+
+        # Bound each decompressed block to a little over the largest
+        # single scanline, so the raw-byte buffer is O(scanline) rather
+        # than O(image), regardless of IDAT chunking or image height.
+        # In an interlaced image the first pass scanlines are the
+        # widest, and they are never wider than a straight scanline.
+        block_limit = self.row_bytes + 1
+        raw = decompress_bounded(self._iter_idat_chunks(lenient=lenient),
+                                 block_limit=block_limit)
+        if self.interlace:
+            rows = self._iter_interlaced_window(
+                raw, left, top, right, bottom)
+        else:
+            rows = self._iter_straight_window(
+                raw, left, top, right, bottom)
+
+        info = dict()
+        for attr in 'greyscale alpha planes bitdepth interlace'.split():
+            info[attr] = getattr(self, attr)
+        info['size'] = (right - left, bottom - top)
+        for attr in 'gamma transparent background'.split():
+            a = getattr(self, attr, None)
+            if a is not None:
+                info[attr] = a
+        if getattr(self, 'x_pixels_per_unit', None):
+            info['physical'] = Resolution(self.x_pixels_per_unit,
+                                          self.y_pixels_per_unit,
+                                          self.unit_is_meter)
+        if self.plte:
+            info['palette'] = self.palette()
+        return right - left, bottom - top, rows, info
+
+    def _iter_idat_chunks(self, lenient=False):
+        """Yield the data of every ``IDAT`` chunk, in file order,
+        stopping at the ``IEND`` chunk.
+        """
+
+        while True:
+            type, data = self.chunk(lenient=lenient)
+            if type == b'IEND':
+                # http://www.w3.org/TR/PNG/#11IEND
+                break
+            if type != b'IDAT':
+                continue
+            # type == b'IDAT'
+            # http://www.w3.org/TR/PNG/#11IDAT
+            if self.colormap and not self.plte:
+                warnings.warn("PLTE chunk is required before IDAT chunk")
+            yield data
+
+    def _window_values(self, recon, left, right):
+        """Extract the window samples for one scanline.
+
+        *recon* is a reconstructed (filter undone) row of packed
+        bytes.  Returns a fresh sequence of raw stored sample values
+        covering pixel columns *left* to *right* - 1, for all of this
+        image's planes (a ``bytearray`` at up to 8 bits, an
+        :class:`array.array` of unsigned shorts at 16 bits).
+        Sub-byte samples are unpacked without including the
+        neighbouring nibble (or other samples) that share a byte with a
+        window edge pixel.
+        """
+
+        if self.bitdepth >= 8:
+            start = left * self.planes * (self.bitdepth // 8)
+            stop = right * self.planes * (self.bitdepth // 8)
+            if self.bitdepth == 8:
+                return bytearray(recon[start:stop])
+            return array('H',
+                         struct.unpack('!%dH' % ((stop - start) // 2),
+                                       recon[start:stop]))
+
+        assert self.bitdepth < 8
+        spb = 8 // self.bitdepth
+        mask = 2 ** self.bitdepth - 1
+        planes = self.planes
+        first_sample = left * planes
+        end_sample = right * planes
+        values = bytearray()
+        # Index of the byte that holds the first sample of interest.
+        byte_index = first_sample // spb
+        # Sample position (high to low) within that byte of the first
+        # sample of interest.
+        shift = self.bitdepth * (
+            spb - 1 - (first_sample % spb))
+        sample_no = first_sample
+        while sample_no < end_sample:
+            o = recon[byte_index]
+            while shift >= 0 and sample_no < end_sample:
+                values.append(mask & (o >> shift))
+                shift -= self.bitdepth
+                sample_no += 1
+            byte_index += 1
+            shift = 8 - self.bitdepth
+        return values
+
+    def _iter_straight_window(self, byte_blocks, left, top, right, bottom):
+        """Yield window rows from a straightlaced (non-interlaced) image.
+
+        Every scanline is reconstructed so that filters which depend on
+        the preceding scanline or the preceding byte are undone
+        correctly, but only rows inside the window produce output and
+        only the window columns are retained.
+        """
+
+        rb = self.row_bytes
+        buffered = bytearray()
+        # The previous (reconstructed) scanline; None on the first line.
+        recon = None
+        row_number = 0
+        for some_bytes in byte_blocks:
+            buffered.extend(some_bytes)
+            while len(buffered) >= rb + 1:
+                filter_type = buffered[0]
+                scanline = buffered[1: rb + 1]
+                del buffered[: rb + 1]
+                recon = self.undo_filter(filter_type, scanline, recon)
+                if top <= row_number < bottom:
+                    yield self._window_values(recon, left, right)
+                row_number += 1
+        if len(buffered) != 0:
+            # :file:format The decompressed IDAT data does not pack
+            # into whole scanlines.
+            raise FormatError('Wrong size for decompressed IDAT chunk.')
+        assert len(buffered) == 0
+
+    def _iter_interlaced_window(self, byte_blocks, left, top, right,
+                                bottom):
+        """Yield window rows from an Adam7 interlaced image.
+
+        Each pass is reconstructed independently (a pass's filters only
+        reference earlier scanlines within the same reduced image).  The
+        window samples gathered from every pass are placed at their true
+        image coordinates, so samples from another pass can never be
+        spliced into the wrong coordinate.  Only window pixels and the
+        per-pass state needed to undo filtering are held in memory.
+        """
+
+        planes = self.planes
+        width = right - left
+        typecode = 'BH'[self.bitdepth > 8]
+        # One output row per window row.  This is the only storage whose
+        # size scales with the window, rather than with the whole image.
+        window = [array(typecode, [0]) * (width * planes)
+                  for _ in range(bottom - top)]
+        buffered = bytearray()
+        blocks = iter(byte_blocks)
+
+        def fill(needed):
+            """Pull bounded decompressed blocks until *needed* bytes are
+            buffered, or the stream is exhausted.
+            """
+
+            while len(buffered) < needed:
+                try:
+                    block = next(blocks)
+                except StopIteration:
+                    break
+                buffered.extend(block)
+
+        for lines in adam7_generate(self.width, self.height):
+            # Previous reconstructed scanline within this pass.
+            recon = None
+            for x, y, xstep in lines:
+                # Pixels per row in this reduced pass image.
+                ppr = int(math.ceil((self.width - x) / float(xstep)))
+                row_size = int(math.ceil(self.psize * ppr))
+                needed = row_size + 1
+                fill(needed)
+                if len(buffered) < needed:
+                    raise FormatError(
+                        'Wrong size for decompressed IDAT chunk.')
+                filter_type = buffered[0]
+                scanline = buffered[1: needed]
+                del buffered[: needed]
+                recon = self.undo_filter(filter_type, scanline, recon)
+                if not (top <= y < bottom):
+                    continue
+                # This pass row cannot touch the window.
+                if x >= right:
+                    continue
+                # First pixel column of this pass row that falls inside
+                # the window, rounded up to a column this pass covers.
+                first = max(left, x)
+                first += (x - first) % xstep
+                if first >= right:
+                    continue
+                # Unpack only the reduced row, then copy just the window
+                # pixels into their true image coordinates.
+                flat = array(typecode,
+                             self._bytes_to_values(recon, width=ppr))
+                row = window[y - top]
+                for image_x in range(first, right, xstep):
+                    pass_index = (image_x - x) // xstep
+                    out_index = (image_x - left) * planes
+                    row[out_index: out_index + planes] = \
+                        flat[pass_index * planes:
+                             (pass_index + 1) * planes]
+        if len(buffered) != 0:
+            raise FormatError('Wrong size for decompressed IDAT chunk.')
+        # Emit in final image row order, regardless of pass arrival
+        # order, so that rows line up with their true y coordinates.
+        for row in window:
+            yield row
+
     def palette(self, alpha='natural'):
         """
         Returns a palette that is a sequence of 3-tuples or 4-tuples,
@@ -2195,6 +2445,87 @@ def decompress(data_blocks):
         # :todo: add a max_length argument here to limit output size.
         yield bytearray(d.decompress(data))
     yield bytearray(d.flush())
+
+
+# Maximum number of decompressed bytes yielded in one block by
+# :func:`decompress_bounded`.  Keeping this small bounds the raw-byte
+# buffer used by the windowed read path independently of the image
+# height and of how the ``IDAT`` data is split into chunks.
+decompress_block_limit = 65536
+
+
+def decompress_bounded(data_blocks, block_limit=None):
+    """
+    Decompress the zlib stream made from the concatenated ``IDAT``
+    chunks, yielding bounded blocks of decompressed bytes.
+
+    Like :func:`decompress`, *data_blocks* should be an iterable that
+    yields the compressed bytes from each ``IDAT`` chunk.  Unlike
+    :func:`decompress`, the decompressor is driven with a ``max_length``
+    so that no yielded block (and hence no raw-byte buffer in the
+    windowed read path) can grow without regard to the image size: a
+    huge image stored in a single ``IDAT`` chunk is still produced a
+    little at a time.  Each yielded block is at most *block_limit* bytes
+    long (defaulting to :data:`decompress_block_limit`).
+    """
+
+    if block_limit is None:
+        block_limit = decompress_block_limit
+    if block_limit < 1:
+        raise ValueError("block_limit must be a positive integer")
+
+    d = zlib.decompressobj()
+
+    def feeds(chunks):
+        """Yield bounded slices of the concatenated compressed input.
+
+        Every yielded slice is at most *block_limit* bytes, so a single
+        huge ``IDAT`` chunk is revisited through a moving cursor rather
+        than being buffered whole or copied repeatedly.
+        """
+
+        for chunk in chunks:
+            start = 0
+            while start < len(chunk):
+                yield chunk[start: start + block_limit]
+                start += block_limit
+
+    # Bounded input not yet consumed by the decompressor (only ever
+    # holds one block_limit-sized slice, plus any unconsumed tail).
+    pending = b''
+    pieces = feeds(iter(data_blocks))
+    chunks_done = False
+    while True:
+        # Accumulate at most block_limit decompressed bytes per yield.
+        out = bytearray()
+        while len(out) < block_limit:
+            capacity = block_limit - len(out)
+            if not pending:
+                try:
+                    pending = next(pieces)
+                except StopIteration:
+                    chunks_done = True
+                    break
+            piece = d.decompress(pending, capacity)
+            # When capacity bounds the output the unconsumed input
+            # prefix comes back through unconsumed_tail and is re-fed;
+            # otherwise the whole bounded slice was consumed.
+            pending = d.unconsumed_tail
+            out.extend(piece)
+            if d.eof:
+                break
+        if out:
+            yield out
+        # Stop when the stream is finished, or when no more compressed
+        # input can be obtained.  The latter also covers a truncated
+        # stream: the caller then finds a non-empty scanline buffer and
+        # raises a format error rather than spinning here forever.
+        if chunks_done or d.eof:
+            break
+    # Flush any trailing output (normally empty for a zlib stream).
+    tail = d.flush()
+    for i in range(0, len(tail), block_limit):
+        yield bytearray(tail[i: i + block_limit])
 
 
 def check_bitdepth_colortype(bitdepth, colortype):

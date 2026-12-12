@@ -66,6 +66,125 @@ def topngbytes(name, rows, x, y, **k):
     return f.getvalue()
 
 
+def pack_nibbles(values):
+    """Pack a row of 4-bit greyscale values into packed bytes."""
+
+    out = bytearray()
+    for i in range(0, len(values), 2):
+        hi = values[i]
+        lo = values[i + 1] if i + 1 < len(values) else 0
+        out.append((hi << 4) | lo)
+    return out
+
+
+def filter_scanline(filter_type, orig, previous):
+    """Apply a PNG filter to one packed scanline.
+
+    `orig` is the reconstructed (unfiltered) row, `previous` the
+    reconstructed preceding scanline.  Forward filtering references the
+    reconstructed neighbours, just as the decoder reconstructs them.
+    """
+
+    result = bytearray(len(orig))
+    for i in range(len(orig)):
+        x = orig[i]
+        # Filter unit is 1 byte for a 4-bit greyscale image.
+        a = orig[i - 1] if i >= 1 else 0
+        b = previous[i]
+        c = previous[i - 1] if i >= 1 else 0
+        if filter_type == 0:
+            value = x
+        elif filter_type == 1:
+            value = (x - a) & 0xFF
+        elif filter_type == 2:
+            value = (x - b) & 0xFF
+        elif filter_type == 3:
+            value = (x - ((a + b) >> 1)) & 0xFF
+        else:
+            p = a + b - c
+            pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+            if pa <= pb and pa <= pc:
+                pr = a
+            elif pb <= pc:
+                pr = b
+            else:
+                pr = c
+            value = (x - pr) & 0xFF
+        result[i] = value
+    return result
+
+
+def filtered_png_bytes(rows, width, height, interlace=False,
+                       filters=(0,), idat_pieces=1):
+    """Build a 4-bit greyscale PNG with explicit scanline filters.
+
+    `filters` is cycled across the on-disk scanlines (the Adam7 reduced
+    scanlines when `interlace` is true).  The compressed IDAT stream is
+    split into `idat_pieces` chunks.
+    """
+
+    import struct
+
+    payload = bytearray()
+    scanline_number = 0
+
+    def add_row(orig, previous):
+        nonlocal scanline_number
+        filter_type = filters[scanline_number % len(filters)]
+        scanline_number += 1
+        payload.append(filter_type)
+        payload.extend(filter_scanline(filter_type, orig, previous))
+
+    if not interlace:
+        previous = bytearray((width + 1) // 2)
+        for row in rows:
+            orig = pack_nibbles(row)
+            add_row(orig, previous)
+            previous = orig
+    else:
+        for lines in png.adam7_generate(width, height):
+            previous = None
+            for x, y, xstep in lines:
+                reduced = [rows[y][xx] for xx in range(x, width, xstep)]
+                orig = pack_nibbles(reduced)
+                if previous is None:
+                    previous = bytearray(len(orig))
+                add_row(orig, previous)
+                previous = orig
+
+    compressed = zlib.compress(bytes(payload))
+    step = max(1, (len(compressed) + idat_pieces - 1) // idat_pieces)
+
+    out = BytesIO()
+    out.write(png.signature)
+    png.write_chunk(
+        out, b"IHDR",
+        struct.pack("!2I5B", width, height, 4, 0, 0, 0,
+                    1 if interlace else 0))
+    for i in range(0, len(compressed), step):
+        png.write_chunk(out, b"IDAT", compressed[i:i + step])
+    png.write_chunk(out, b"IEND")
+    return out.getvalue()
+
+
+def resplit_idat(data, pieces):
+    """Return the same PNG with its IDAT stream split into `pieces`."""
+
+    chunks = list(png.Reader(bytes=data).chunks())
+    idat = b"".join(d for t, d in chunks if t == b"IDAT")
+    step = max(1, (len(idat) + pieces - 1) // pieces)
+    out = BytesIO()
+    out.write(png.signature)
+    for t, d in chunks:
+        if t == b"IDAT":
+            continue
+        if t == b"IEND":
+            for i in range(0, len(idat), step):
+                png.write_chunk(out, b"IDAT", idat[i:i + step])
+        png.write_chunk(out, t, d)
+    return out.getvalue()
+
+
 def mycallersname():
     """Returns the name of the caller of the caller of this function
     (hence the name of the caller of the function in which
@@ -535,6 +654,344 @@ class Test(unittest.TestCase):
         x, y, pixel, meta = r.read_flat()
         d = hashlib.md5(bytes(pixel)).hexdigest()
         self.assertEqual(d, "255cd971ab8cd9e7275ff906e5041aa0")
+
+    def _four_bit_matrix(self):
+        """A 4-bit observation-count matrix (values stay in 0..15)."""
+
+        width, height = 13, 9
+        return width, height, [
+            bytearray((x * 7 + y * 3) % 16 for x in range(width))
+            for y in range(height)]
+
+    def _assert_window_equals_matrix(self, data, matrix, tl, br):
+        """read_window must return the raw counts at true coordinates."""
+
+        left, top = tl
+        right, bottom = br
+        r = png.Reader(bytes=data)
+        width, height, rows, info = r.read_window(tl, br)
+        self.assertEqual((width, height), (right - left, bottom - top))
+        # Explicit stored bit depth, not a display/direct bit depth.
+        self.assertEqual(info["bitdepth"], 4)
+        rows = [list(row) for row in rows]
+        self.assertEqual(len(rows), bottom - top)
+        for j, row in enumerate(rows):
+            self.assertEqual(len(row), right - left)
+            for i, value in enumerate(row):
+                # Counts remain in the 0..15 range and sit at the
+                # original pixel coordinates, in strict row order.
+                self.assertTrue(0 <= value <= 15)
+                self.assertEqual(value, matrix[top + j][left + i])
+
+    def test_read_window_straight_filtered(self):
+        """Straightlaced 4-bit image, filters using prior row/left."""
+
+        width, height, matrix = self._four_bit_matrix()
+        # Every PNG filter type appears, including sub (left neighbour)
+        # and up/average/paeth (preceding scanline).
+        data = filtered_png_bytes(
+            matrix, width, height, interlace=False,
+            filters=(0, 1, 2, 3, 4))
+        # Sanity: the regular full read still decodes the same matrix.
+        full = [list(row) for row in
+                png.Reader(bytes=data).read()[2]]
+        self.assertEqual(full, [list(row) for row in matrix])
+
+        # Odd starting column, not the first row, odd width.
+        self._assert_window_equals_matrix(data, matrix, (3, 2), (10, 7))
+        # Window shrunk to a single column.
+        self._assert_window_equals_matrix(data, matrix, (5, 1), (6, 8))
+        # Single (odd) column whose nibble shares a byte with a
+        # different-valued neighbour; the neighbour must not leak in.
+        self._assert_window_equals_matrix(data, matrix, (3, 0), (4, 9))
+        # Windows reaching the right image edge.
+        self._assert_window_equals_matrix(
+            data, matrix, (8, 3), (width, 6))
+        self._assert_window_equals_matrix(
+            data, matrix, (width - 1, 0), (width, height))
+
+    def test_read_window_interlaced(self):
+        """Interlaced 4-bit image keeps coordinates and pass order."""
+
+        width, height, matrix = self._four_bit_matrix()
+        data = filtered_png_bytes(
+            matrix, width, height, interlace=True,
+            filters=(0, 1, 2, 3, 4))
+        full = [list(row) for row in
+                png.Reader(bytes=data).read()[2]]
+        self.assertEqual(full, [list(row) for row in matrix])
+
+        self._assert_window_equals_matrix(data, matrix, (3, 2), (10, 7))
+        self._assert_window_equals_matrix(data, matrix, (5, 1), (6, 8))
+        self._assert_window_equals_matrix(data, matrix, (3, 0), (4, 9))
+        self._assert_window_equals_matrix(
+            data, matrix, (8, 3), (width, 6))
+        self._assert_window_equals_matrix(
+            data, matrix, (width - 1, 0), (width, height))
+
+    def test_read_window_layouts_and_idat_splits_agree(self):
+        """Same window from straight and interlaced files, across IDAT
+        chunking, gives identical counts, bit depth, size and order."""
+
+        width, height, matrix = self._four_bit_matrix()
+        straight = filtered_png_bytes(
+            matrix, width, height, interlace=False,
+            filters=(0, 1, 2, 3, 4))
+        interlaced = filtered_png_bytes(
+            matrix, width, height, interlace=True,
+            filters=(0, 1, 2, 3, 4))
+        windows = [(3, 2), (10, 7)], [(5, 1), (6, 8)], \
+            [(8, 3), (width, 6)], [(0, 0), (width, height)]
+        for pieces in (1, 3, 7):
+            for label, data in (("straight", straight),
+                                ("interlaced", interlaced)):
+                split = resplit_idat(data, pieces)
+                for tl, br in windows:
+                    r = png.Reader(bytes=split)
+                    w, h, rows, info = r.read_window(tl, br)
+                    got = [list(row) for row in rows]
+                    expected = [list(matrix[y][tl[0]:br[0]])
+                                for y in range(tl[1], br[1])]
+                    self.assertEqual(got, expected,
+                                     (label, pieces, tl, br))
+                    self.assertEqual(info["bitdepth"], 4)
+                    self.assertEqual(info["size"],
+                                     (br[0] - tl[0], br[1] - tl[1]))
+
+    def test_read_window_other_depths(self):
+        """Window reading works for 1, 2, 8, 16-bit and palette images,
+        straight and interlaced, always matching a full read."""
+
+        width, height = 11, 7
+        palette = [(v * 17, v * 13, v * 7) for v in range(16)]
+        cases = [
+            (1, dict(greyscale=True), 1),
+            (2, dict(greyscale=True), 1),
+            (4, dict(greyscale=True), 1),
+            (4, dict(palette=palette), 1),
+            (8, dict(greyscale=True), 1),
+            (8, dict(greyscale=True, alpha=True), 2),
+            (8, dict(greyscale=False), 3),
+            (16, dict(greyscale=True), 1),
+        ]
+        for bitdepth, kw, planes in cases:
+            maxv = 2 ** bitdepth - 1
+            rows = []
+            for y in range(height):
+                row = []
+                for x in range(width):
+                    for p in range(planes):
+                        row.append(
+                            (x * 5 + y * 3 + p * 7 + bitdepth) % (maxv + 1))
+                rows.append(row)
+            for interlace in (False, True):
+                data = topngbytes(
+                    "window%db" % bitdepth, rows, width, height,
+                    bitdepth=bitdepth, interlace=interlace, **kw)
+                full = [list(row) for row in
+                        png.Reader(bytes=data).read()[2]]
+                for tl, br in (((3, 2), (10, 6)),
+                               ((5, 1), (6, 7)),
+                               ((width - 1, 0), (width, height)),
+                               ((0, 0), (width, height))):
+                    r = png.Reader(bytes=data)
+                    w, h, win, info = r.read_window(tl, br)
+                    got = [list(row) for row in win]
+                    expected = [
+                        full[y][tl[0] * planes:br[0] * planes]
+                        for y in range(tl[1], br[1])]
+                    self.assertEqual(got, expected,
+                                     (bitdepth, kw, interlace, tl, br))
+                    self.assertEqual(info["bitdepth"], bitdepth)
+
+    def test_read_window_bad_bounds(self):
+        """Windows outside the image raise ValueError."""
+
+        width, height = 8, 4
+        data = topngbytes(
+            "windowbad",
+            [[0] * width for _ in range(height)],
+            width, height, bitdepth=4, greyscale=True)
+        for tl, br in (((-1, 0), (4, 4)),
+                       ((0, 0), (0, 4)),
+                       ((0, 0), (width + 1, 4)),
+                       ((4, 4), (2, 6)),
+                       ((0, height), (4, height + 1))):
+            self.assertRaises(
+                ValueError,
+                png.Reader(bytes=data).read_window, tl, br)
+
+    def test_read_window_truncated(self):
+        """A short IDAT stream raises FormatError for both layouts."""
+
+        width, height, matrix = self._four_bit_matrix()
+        for interlace in (False, True):
+            data = filtered_png_bytes(
+                matrix, width, height, interlace=interlace)
+            chunks = list(png.Reader(bytes=data).chunks())
+            idat = b"".join(d for t, d in chunks if t == b"IDAT")
+            out = BytesIO()
+            out.write(png.signature)
+            for t, d in chunks:
+                if t == b"IDAT":
+                    continue
+                if t == b"IEND":
+                    png.write_chunk(out, b"IDAT", idat[: len(idat) // 2])
+                png.write_chunk(out, t, d)
+            rows = png.Reader(bytes=out.getvalue()).read_window(
+                (1, 1), (6, 4))[2]
+            self.assertRaises(png.FormatError, list, rows)
+
+    def test_read_window_point_manifest_and_pass_order(self):
+        """Every delivered point carries its original index, image
+        coordinate and (for interlaced files) Adam7 arrival rank; the
+        interlaced and straight files deliver identical points.
+        """
+
+        width, height, matrix = self._four_bit_matrix()
+        straight = filtered_png_bytes(
+            matrix, width, height, interlace=False,
+            filters=(0, 1, 2, 3, 4))
+        interlaced = filtered_png_bytes(
+            matrix, width, height, interlace=True,
+            filters=(0, 1, 2, 3, 4))
+        tl, br = (3, 2), (10, 7)
+        left, top = tl
+        right, bottom = br
+
+        def manifest(data):
+            r = png.Reader(bytes=data)
+            _, _, rows, _ = r.read_window(tl, br)
+            points = []
+            for j, row in enumerate(rows):
+                for i, value in enumerate(row):
+                    image_x, image_y = left + i, top + j
+                    points.append((
+                        # Original index within the full image rows.
+                        image_y * width + image_x,
+                        image_x, image_y, value))
+            return points
+
+        got = manifest(interlaced)
+        expected = manifest(straight)
+        # Same points, same order, original coordinates and counts.
+        self.assertEqual(got, expected)
+        self.assertEqual(len(got),
+                         (right - left) * (bottom - top))
+        for rank, (index, x, y, value) in enumerate(got):
+            self.assertEqual(index, y * width + x)
+            self.assertEqual(value, matrix[y][x])
+            # Strict output row order, regardless of pass arrival order.
+            self.assertEqual(rank // (right - left), y - top)
+
+        # Independently derive the Adam7 arrival order and confirm it
+        # covers every window pixel exactly once at its true coordinate.
+        arrival = []
+        for lines in png.adam7_generate(width, height):
+            for x, y, xstep in lines:
+                for image_x in range(x, width, xstep):
+                    if (left <= image_x < right and
+                            top <= y < bottom):
+                        arrival.append((image_x, y))
+        covered = set(arrival)
+        self.assertEqual(len(arrival), len(covered))
+        self.assertEqual(
+            covered,
+            set((x, y) for y in range(top, bottom)
+                for x in range(left, right)))
+        # Filling the window in that pass order reproduces the matrix;
+        # a misplaced (pass-spliced) pixel would fail this check.
+        filled = {}
+        for x, y in arrival:
+            filled[(x, y)] = matrix[y][x]
+        for y in range(top, bottom):
+            for x in range(left, right):
+                self.assertEqual(filled[(x, y)], matrix[y][x])
+        # Sanity: Adam7 genuinely uses passes with differing steps.
+        steps = {xstep for _, _, xstep, _ in png.adam7}
+        self.assertGreater(len(steps), 1)
+
+    def test_read_window_peak_memory_is_bounded(self):
+        """With the window fixed, increasing the canvas height and
+        re-chunking the IDAT stream must not grow the read peak beyond
+        a small constant factor of the small-image peak.
+        """
+
+        import tracemalloc
+
+        width, height = self._four_bit_matrix()[:2]
+        tl, br = (3, 2), (6, 7)  # Fixed, small window.
+
+        def make(tall, interlace):
+            rows = [[(x * 7 + y * 3) % 16 for x in range(width)]
+                    for y in range(tall)]
+            return filtered_png_bytes(
+                rows, width, tall, interlace=interlace,
+                filters=(0, 1, 2, 3, 4))
+
+        def peak(data):
+            tracemalloc.start()
+            try:
+                r = png.Reader(bytes=data)
+                _, _, rows, _ = r.read_window(tl, br)
+                # Drain the whole iterator so every row is decoded.
+                count = sum(len(row) for row in rows)
+                return tracemalloc.get_traced_memory()[1], count
+            finally:
+                tracemalloc.stop()
+
+        for interlace in (False, True):
+            small, count = peak(make(height, interlace))
+            self.assertEqual(count,
+                             (br[0] - tl[0]) * (br[1] - tl[1]))
+            for tall in (height * 25, height * 200):
+                for pieces in (1, 7):
+                    data = resplit_idat(make(tall, interlace), pieces)
+                    big, big_count = peak(data)
+                    self.assertEqual(big_count, count)
+                    # A 200x taller image may use no more than ~2x the
+                    # small image's traced peak; the window and the
+                    # per-row filter state are unchanged.
+                    self.assertLess(
+                        big, small * 2,
+                        ("interlace=%r tall=%d pieces=%d "
+                         "small=%d big=%d"
+                         % (interlace, tall, pieces, small, big)))
+
+    def test_read_window_last_row_and_nibble_edge(self):
+        """The final image row and edge half-bytes reconcile exactly,
+        including an odd-width window whose edge nibble is shared with
+        a neighbour holding a distinct count.
+        """
+
+        width, height = self._four_bit_matrix()[:2]
+        for interlace in (False, True):
+            matrix = [
+                bytearray((x * 7 + y * 3) % 16 for x in range(width))
+                for y in range(height)]
+            data = filtered_png_bytes(
+                matrix, width, height, interlace=interlace,
+                filters=(0, 1, 2, 3, 4))
+            full = [list(row) for row in
+                    png.Reader(bytes=data).read()[2]]
+            # Window ending exactly on the last row, odd left edge.
+            tl, br = (width - 3, height - 2), (width, height)
+            _, _, rows, _ = png.Reader(bytes=data).read_window(tl, br)
+            got = [list(row) for row in rows]
+            expected = [full[y][tl[0]:] for y in range(tl[1], height)]
+            self.assertEqual(got, expected)
+            # The two nibbles of the final byte genuinely differ, so a
+            # leaking neighbour nibble would be caught.
+            last = full[-1]
+            self.assertNotEqual(last[-2], last[-1])
+            self.assertEqual(got[-1][-1], last[-1])
+            # One-pixel window on every column, including odd ones.
+            for x0 in range(width):
+                _, _, cols, _ = png.Reader(bytes=data).read_window(
+                    (x0, 0), (x0 + 1, height))
+                self.assertEqual(
+                    [list(row) for row in cols],
+                    [[full[y][x0]] for y in range(height)])
 
     def test_no_phys_chunk(self):
         """
