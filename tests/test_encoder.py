@@ -1099,6 +1099,7 @@ class OptionsTestCase(unittest.TestCase):
             {
                 **layer_options_1,
                 "check_winding_order": True,
+                "drop_degenerate_polygons": True,
                 "extents": 42,
                 "max_geometry_validate_tries": 5,
                 "on_invalid_geometry": None,
@@ -1110,6 +1111,7 @@ class OptionsTestCase(unittest.TestCase):
             {
                 **layer_options_2,
                 "check_winding_order": True,
+                "drop_degenerate_polygons": True,
                 "extents": 42,
                 "max_geometry_validate_tries": 5,
                 "on_invalid_geometry": None,
@@ -1122,6 +1124,7 @@ class OptionsTestCase(unittest.TestCase):
             {
                 **layer_options_2,
                 "check_winding_order": True,
+                "drop_degenerate_polygons": True,
                 "extents": 4096,
                 "max_geometry_validate_tries": 5,
                 "on_invalid_geometry": None,
@@ -1134,6 +1137,7 @@ class OptionsTestCase(unittest.TestCase):
             {
                 **layer_options_1,
                 "check_winding_order": True,
+                "drop_degenerate_polygons": True,
                 "extents": 4096,
                 "max_geometry_validate_tries": 5,
                 "on_invalid_geometry": None,

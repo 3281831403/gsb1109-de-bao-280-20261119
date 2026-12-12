@@ -387,3 +387,27 @@ and then:
 ## Changelog
 
 Click [here](https://github.com/tilezen/mapbox-vector-tile/blob/master/CHANGELOG.md) to see what changed over time in various versions.
+
+## Offline seam-tile publish & verification workbench
+
+This checkout adds a local publishing and independent-review workbench under
+[`publishkit/`](publishkit/) plus `tools/mvt_publish.py` and `tools/bench.py`,
+built for the projection-seam tile reconciliation scenario. It publishes a
+deterministic short sample (a seam-crossing coast with an exactly horizontal
+edge, a narrow hole that collapses on the coarse grid, an independent island
+beside the hole, a zero-area source object and an adjacent fine zoom level) in
+both Y-axis conventions, reads every tile back with a standalone wire/command
+reader and with the library decoder, rasterizes PNG evidence with Pillow, and
+runs an incremental interior-face republish measurement.
+
+```bash
+python3 -m pytest tests/ -q
+python3 -m publishkit.cli verify        # writes artifacts/mvt280/verification_report.json + PNGs
+python3 tools/bench.py fate              # expected source/tile fate oracle
+```
+
+The encoder also gained an opt-out integer-grid degeneration filter
+(`drop_degenerate_polygons`, default `True`): zero-area exterior parts are
+removed as whole features while zero-area inner rings are dropped locally.
+See [DELIVERY.md](DELIVERY.md) for the clause-by-clause mapping, module map and
+evidence locations.

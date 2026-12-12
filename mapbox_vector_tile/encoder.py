@@ -8,6 +8,7 @@ from shapely.ops import transform
 from shapely.wkb import loads as load_wkb
 from shapely.wkt import loads as load_wkt
 
+from mapbox_vector_tile.degenerate import drop_degenerate_polygon_parts
 from mapbox_vector_tile.geom_encoder import GeometryEncoder
 from mapbox_vector_tile.Mapbox import vector_tile_pb2 as vector_tile
 from mapbox_vector_tile.polygon import make_it_valid
@@ -189,6 +190,13 @@ class VectorTile:
             return transform(self.layer_options["transformer"], geom)
 
     def add_feature(self, feature, shape):
+        if self.layer_options["drop_degenerate_polygons"] and shape.geom_type in ("Polygon", "MultiPolygon"):
+            shape = drop_degenerate_polygon_parts(shape)
+            if shape is None or shape.is_empty:
+                # The whole item collapsed to a line/point on the tile grid:
+                # do not emit a POLYGON feature that only carries a line ring.
+                return
+
         geom_encoder = GeometryEncoder(self.layer_options["y_coord_down"], self.layer_options["extents"])
         geometry = geom_encoder.encode(shape)
 

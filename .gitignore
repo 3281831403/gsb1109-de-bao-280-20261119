@@ -6,3 +6,14 @@ mapbox_vector_tile.egg-info/
 .coverage
 bench/fgeoms.wkt.zip
 node_modules/
+
+# Local virtualenvs and test/tool caches
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.cache/

@@ -24,8 +24,12 @@ include = [
     { path = "CHANGELOG.md", format = "sdist" },
 ]
 packages = [
-    { include = "mapbox_vector_tile" }
+    { include = "mapbox_vector_tile" },
+    { include = "publishkit" },
 ]
+
+[tool.poetry.scripts]
+mvt-publish = "publishkit.cli:main"
 
 [build-system]
 requires = ["poetry_core>=1.0.0"]

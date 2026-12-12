@@ -44,6 +44,10 @@ DEFAULT_ENCODE_OPTIONS = {
     "on_invalid_geometry": None,
     "check_winding_order": True,
     "max_geometry_validate_tries": 5,
+    # Drop polygon exterior parts that collapse to a line/point on the integer
+    # grid (whole-feature removal) and drop zero-area interior rings only
+    # (local hole degeneration). Set to False to keep the legacy raw stream.
+    "drop_degenerate_polygons": True,
 }
 
 DEFAULT_DECODE_OPTIONS = {"y_coord_down": False, "transformer": None, "geojson": True}
